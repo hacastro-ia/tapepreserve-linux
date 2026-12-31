@@ -348,11 +348,11 @@ int main(int argc, char **argv)
         tp::dvgrab::Opciones o;
         o.puerto = 1; o.guid = 0x080046; o.hdv = true; o.base = "/tmp/maestro/MAESTRO_Cinta";
         std::vector<std::string> a = tp::dvgrab::construirArgumentos(o);
-        std::vector<std::string> esperado = { "-interactive", "-card", "1", "-guid", "80046", "-format", "hdv", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta" };
+        std::vector<std::string> esperado = { "-interactive", "-card", "1", "-guid", "80046", "-format", "hdv", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta-" };
         check(a == esperado, "dvgrab: argumentos HDV con -card 1 y -guid");
         o.puerto = -1; o.guid = 0; o.hdv = false;
         a = tp::dvgrab::construirArgumentos(o);
-        std::vector<std::string> esperado2 = { "-interactive", "-format", "raw", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta" };
+        std::vector<std::string> esperado2 = { "-interactive", "-format", "raw", "-s", "0", "-F", "0", "/tmp/maestro/MAESTRO_Cinta-" };
         check(a == esperado2, "dvgrab: argumentos DV sin -card ni -guid");
     }
     {

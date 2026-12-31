@@ -492,13 +492,19 @@ static std::vector<std::string> listarFragmentos(const std::string &carpeta, con
     std::vector<std::string> r;
     DIR *d = opendir(carpeta.c_str());
     if (!d) return r;
-    const std::string pref = nombreBase + "-";
+    const std::string pref = nombreBase;
     struct dirent *ent;
     while ((ent = readdir(d)) != nullptr)
     {
         std::string n = ent->d_name;
         if (n.size() > pref.size() && n.compare(0, pref.size(), pref) == 0)
-            r.push_back(carpeta + "/" + n);
+        {
+            const char sig = n[pref.size()];
+            // dvgrab usa <base>-001.ext; se acepta también <base>001.ext por si
+            // alguna versión no inserta el guion.
+            if (sig == '-' || (sig >= '0' && sig <= '9'))
+                r.push_back(carpeta + "/" + n);
+        }
     }
     closedir(d);
     std::sort(r.begin(), r.end());

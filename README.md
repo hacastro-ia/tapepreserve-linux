@@ -175,6 +175,13 @@ sudo udevadm trigger --subsystem-match=firewire
 7. Al terminar la cinta, pulsa **■ DETENER CAPTURA**.
 8. Espera a «Listo: captura y división terminadas.».
 
+
+> La vista previa y los datos en vivo de la tira LCD (timecode, fecha/hora de
+> grabación, duración, tamaño, errores) aparecen **al empezar la captura** con
+> `● CAPTURAR CINTA`. Los botones de transporte en reposo mueven la cinta, pero
+> no inician la captura ni la vista previa. La vista previa tampoco se muestra si
+> `ffmpeg` no está instalado.
+
 ### Controles de cinta
 
 - **En reposo:** `Rebobinar`, `Atrás`, `Parar`, `Pausa`, `Reproducir`,
@@ -189,7 +196,7 @@ sudo udevadm trigger --subsystem-match=firewire
 La aplicación ejecuta, sin shell intermedio:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
@@ -501,7 +508,7 @@ sudo udevadm trigger --subsystem-match=firewire
 La aplicación ejecuta, sin shell intermedio:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.
@@ -795,7 +802,7 @@ sudo udevadm trigger --subsystem-match=firewire
 La aplicación ejecuta, sin shell intermedio:
 
 ```text
-dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>
+dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_base>-
 ```
 
 - `-card <puerto>`: índice de tarjeta raw1394 que corresponde a `/dev/fwN`.

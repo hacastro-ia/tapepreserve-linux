@@ -963,7 +963,8 @@ static void crearInterfaz()
     gtk_widget_set_valign(g_app->vistaImagen, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(g_app->vistaImagen, TRUE);
     gtk_widget_set_vexpand(g_app->vistaImagen, TRUE);
-    g_app->lblSinSenal = gtk_label_new("SIN SEÑAL");
+    g_app->lblSinSenal = gtk_label_new("SIN SEÑAL\nLa vista previa y el timecode en vivo aparecen al pulsar «CAPTURAR CINTA».");
+    gtk_label_set_justify(GTK_LABEL(g_app->lblSinSenal), GTK_JUSTIFY_CENTER);
     agregarClase(g_app->lblSinSenal, "tenue");
     gtk_widget_set_halign(g_app->lblSinSenal, GTK_ALIGN_CENTER);
     gtk_widget_set_valign(g_app->lblSinSenal, GTK_ALIGN_CENTER);

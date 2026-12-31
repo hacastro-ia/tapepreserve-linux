@@ -31,7 +31,12 @@ std::vector<std::string> construirArgumentos(const Opciones &op)
     args.push_back("0");
     args.push_back("-F");             // fotogramas máximos por archivo: 0 = sin límite
     args.push_back("0");
-    args.push_back(op.base);
+    // dvgrab escribe <base>NNN.ext; se termina la base en '-' para obtener
+    // <base>-001.dv|.m2t de forma predecible (como en los ejemplos de dvgrab).
+    if (!op.base.empty() && op.base.back() == '-')
+        args.push_back(op.base);
+    else
+        args.push_back(op.base + "-");
     return args;
 }
 
