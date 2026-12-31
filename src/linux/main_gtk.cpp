@@ -757,8 +757,9 @@ static gboolean timerUI(gpointer)
         establecerEstadoUI("Listo.", "atenuado");
     }
 
-    if (e.fase == "error" && g_app->ultimaFase != "error" && !e.mensaje.empty())
-        mostrarAlerta("TapePreserve", e.mensaje);
+    // Los errores asíncronos se muestran en la cabecera y en el registro, nunca con
+    // un diálogo modal desde el temporizador: así la ventana y el botón Detener
+    // siguen respondiendo siempre.
     g_app->ultimaFase = e.fase;
 
     // Escenas

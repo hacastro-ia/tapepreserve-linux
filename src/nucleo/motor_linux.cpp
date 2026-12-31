@@ -573,6 +573,8 @@ Motor::~Motor()
 
 void Motor::log(const std::string &linea)
 {
+    fprintf(stderr, "[TapePreserve] %s\n", linea.c_str());
+    fflush(stderr);
     time_t t = time(nullptr);
     struct tm tmv;
     localtime_r(&t, &tmv);
