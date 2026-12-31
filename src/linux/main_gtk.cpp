@@ -784,7 +784,7 @@ static GtkWidget *crearFilaLcd(const char *titulo, GtkWidget **outValor, bool es
     agregarClase(t, "lcd-titulo");
     GtkWidget *v = gtk_label_new(esTimecode ? "--:--:--:--" : "—");
     gtk_label_set_xalign(GTK_LABEL(v), 0.0f);
-    gtk_label_set_ellipsize(GTK_LABEL(v), PANGO_ELLIPSIZE_TAIL);
+    gtk_label_set_ellipsize(GTK_LABEL(v), PANGO_ELLIPSIZE_END);
     agregarClase(v, esTimecode ? "lcd-tc" : "lcd-valor");
     gtk_box_pack_start(GTK_BOX(caja), t, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(caja), v, FALSE, FALSE, 0);
@@ -857,7 +857,7 @@ static void crearInterfaz()
     agregarClase(sub, "subtitulo");
     g_app->lblEstado = gtk_label_new("Listo.");
     gtk_label_set_xalign(GTK_LABEL(g_app->lblEstado), 1.0f);
-    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblEstado), PANGO_ELLIPSIZE_TAIL);
+    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblEstado), PANGO_ELLIPSIZE_END);
     agregarClase(g_app->lblEstado, "estado");
     gtk_box_pack_start(GTK_BOX(cab), titulo, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(cab), sub, FALSE, FALSE, 0);
@@ -877,10 +877,10 @@ static void crearInterfaz()
     gtk_box_pack_start(GTK_BOX(pcam), micro("CÁMARA"), FALSE, FALSE, 0);
     g_app->lblCamara = etiqueta("Buscando cámara…", "valor");
     g_app->lblFabricante = etiqueta("—", "atenuado");
-    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblFabricante), PANGO_ELLIPSIZE_TAIL);
+    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblFabricante), PANGO_ELLIPSIZE_END);
     g_app->lblFormatoCam = etiqueta("Formato: —", "acento");
     g_app->lblEstadoCam = etiqueta("Desconectada", "tenue");
-    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblEstadoCam), PANGO_ELLIPSIZE_TAIL);
+    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblEstadoCam), PANGO_ELLIPSIZE_END);
     gtk_box_pack_start(GTK_BOX(pcam), g_app->lblCamara, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pcam), g_app->lblFabricante, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(pcam), g_app->lblFormatoCam, FALSE, FALSE, 0);

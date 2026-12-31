@@ -1277,7 +1277,10 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         FILE *ft = fopen(fragmentos[0].c_str(), "rb");
         if (ft)
         {
-            fread(cab, 1, 3, ft);
+            if (fread(cab, 1, 3, ft) != 3)
+            {
+                cab[0] = 0; cab[1] = 0; cab[2] = 0;
+            }
             fclose(ft);
         }
         if (cab[0] == 0x1f && cab[1] == 0x07 && cab[2] == 0x00 && formato != FORMATO_DV)
