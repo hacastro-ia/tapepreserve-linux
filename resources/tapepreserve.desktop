@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TapePreserve
+Comment=Captura y preservación de cintas MiniDV, Digital8 y HDV por FireWire
+Exec=tapepreserve
+Icon=tapepreserve
+Terminal=false
+Categories=AudioVideo;Video;
+StartupNotify=true
