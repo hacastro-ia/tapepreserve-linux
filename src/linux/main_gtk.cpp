@@ -73,6 +73,7 @@ struct App
     std::string ultimoRegistro;
     std::string firmaEscenas;
     std::string ultimaFase;
+    std::string claveBotones;
 };
 
 static App *g_app = nullptr;
@@ -212,18 +213,6 @@ static void establecerEstadoUI(const std::string &texto, const char *clase)
     cambiarColorEstado(g_app->lblEstado, clase);
 }
 
-static bool confirmar(const char *titulo, const std::string &mensaje)
-{
-    GtkWidget *d = gtk_message_dialog_new(GTK_WINDOW(g_app->ventana), GTK_DIALOG_MODAL,
-                                           GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE, "%s", titulo);
-    gtk_window_set_title(GTK_WINDOW(d), "TapePreserve");
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(d), "%s", mensaje.c_str());
-    gtk_dialog_add_button(GTK_DIALOG(d), "Cancelar", GTK_RESPONSE_CANCEL);
-    gtk_dialog_add_button(GTK_DIALOG(d), "Continuar", GTK_RESPONSE_ACCEPT);
-    const int resp = gtk_dialog_run(GTK_DIALOG(d));
-    gtk_widget_destroy(d);
-    return resp == GTK_RESPONSE_ACCEPT;
-}
 
 // ---------------------------------------------------------------------------
 // Vista previa: fotograma RGBA recibido en un hilo de ffmpeg
@@ -580,14 +569,8 @@ static void onCapturar(GtkButton *, gpointer)
                                "Solo hay " + tp::humanSize(libre) + " libres en la carpeta de destino. Se necesita al menos 1 GB.");
                 return;
             }
-            if (libre < (unsigned long long)(15ULL * 1024 * 1024 * 1024))
-            {
-                char b[300];
-                snprintf(b, sizeof(b),
-                         "Quedan %.1f GB libres en el destino.\n\nUn minuto de DV ocupa unos 216 MB y un minuto de HDV a 25 Mbps unos 187 MB.\n¿Continuar de todos modos?",
-                         (double)libre / (1024.0 * 1024.0 * 1024.0));
-                if (!confirmar("Poco espacio libre", b)) return;
-            }
+            // Entre 1 GB y 15 GB se avisa en el registro (lo hace el motor) pero no se
+            // bloquea la interfaz con un diálogo modal antes de capturar.
         }
     }
 
@@ -682,61 +665,68 @@ static gboolean timerUI(gpointer)
     const bool capturando = (e.fase == "capturando");
     const bool procesando = (e.fase == "procesando");
 
-    if (capturando)
+    // Solo se re-estilizan los botones cuando cambia el estado, para no cargar la CPU.
+    const std::string claveBotones = e.fase + "|" + (e.pausado ? "1" : "0");
+    if (claveBotones != g_app->claveBotones)
     {
-        gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "■ DETENER CAPTURA");
-        ponerClase(g_app->btnCapturar, "btn-primario", false);
-        ponerClase(g_app->btnCapturar, "btn-peligro", true);
-        ponerSensible(g_app->btnCapturar, true);
-        gtk_button_set_label(GTK_BUTTON(g_app->btnPausa), e.pausado ? "Reanudar" : "Pausa");
-        ponerSensible(g_app->btnPausa, true);
-        ponerSensible(g_app->btnRebobinar, false);
-        ponerSensible(g_app->btnAtras, false);
-        ponerSensible(g_app->btnParar, false);
-        ponerSensible(g_app->btnPlay, false);
-        ponerSensible(g_app->btnAdelantar, false);
-        ponerSensible(g_app->btnElegir, false);
-        ponerSensible(g_app->btnFormato, false);
-        ponerSensible(g_app->btnRedividir, false);
-        ponerSensible(g_app->campoEtiqueta, false);
-        ponerSensible(g_app->btnAbrir, true);
-    }
-    else if (procesando)
-    {
-        gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "PROCESANDO…");
-        ponerClase(g_app->btnCapturar, "btn-primario", false);
-        ponerClase(g_app->btnCapturar, "btn-peligro", false);
-        ponerSensible(g_app->btnCapturar, false);
-        ponerSensible(g_app->btnPausa, false);
-        ponerSensible(g_app->btnRebobinar, false);
-        ponerSensible(g_app->btnAtras, false);
-        ponerSensible(g_app->btnParar, false);
-        ponerSensible(g_app->btnPlay, false);
-        ponerSensible(g_app->btnAdelantar, false);
-        ponerSensible(g_app->btnElegir, false);
-        ponerSensible(g_app->btnFormato, false);
-        ponerSensible(g_app->btnRedividir, false);
-        ponerSensible(g_app->campoEtiqueta, false);
-        ponerSensible(g_app->btnAbrir, true);
-    }
-    else
-    {
-        gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "● CAPTURAR CINTA");
-        ponerClase(g_app->btnCapturar, "btn-primario", true);
-        ponerClase(g_app->btnCapturar, "btn-peligro", false);
-        ponerSensible(g_app->btnCapturar, true);
-        gtk_button_set_label(GTK_BUTTON(g_app->btnPausa), "Pausa");
-        ponerSensible(g_app->btnPausa, true);
-        ponerSensible(g_app->btnRebobinar, true);
-        ponerSensible(g_app->btnAtras, true);
-        ponerSensible(g_app->btnParar, true);
-        ponerSensible(g_app->btnPlay, true);
-        ponerSensible(g_app->btnAdelantar, true);
-        ponerSensible(g_app->btnElegir, true);
-        ponerSensible(g_app->btnFormato, true);
-        ponerSensible(g_app->btnRedividir, true);
-        ponerSensible(g_app->campoEtiqueta, true);
-        ponerSensible(g_app->btnAbrir, true);
+        g_app->claveBotones = claveBotones;
+        if (capturando)
+        {
+            gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "■ DETENER CAPTURA");
+            ponerClase(g_app->btnCapturar, "btn-primario", false);
+            ponerClase(g_app->btnCapturar, "btn-peligro", true);
+            ponerSensible(g_app->btnCapturar, true);
+            gtk_button_set_label(GTK_BUTTON(g_app->btnPausa), e.pausado ? "Reanudar" : "Pausa");
+            ponerSensible(g_app->btnPausa, true);
+            ponerSensible(g_app->btnRebobinar, false);
+            ponerSensible(g_app->btnAtras, false);
+            ponerSensible(g_app->btnParar, false);
+            ponerSensible(g_app->btnPlay, false);
+            ponerSensible(g_app->btnAdelantar, false);
+            ponerSensible(g_app->btnElegir, false);
+            ponerSensible(g_app->btnFormato, false);
+            ponerSensible(g_app->btnRedividir, false);
+            ponerSensible(g_app->campoEtiqueta, false);
+            ponerSensible(g_app->btnAbrir, true);
+        }
+        else if (procesando)
+        {
+            gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "PROCESANDO…");
+            ponerClase(g_app->btnCapturar, "btn-primario", false);
+            ponerClase(g_app->btnCapturar, "btn-peligro", false);
+            ponerSensible(g_app->btnCapturar, false);
+            ponerSensible(g_app->btnPausa, false);
+            ponerSensible(g_app->btnRebobinar, false);
+            ponerSensible(g_app->btnAtras, false);
+            ponerSensible(g_app->btnParar, false);
+            ponerSensible(g_app->btnPlay, false);
+            ponerSensible(g_app->btnAdelantar, false);
+            ponerSensible(g_app->btnElegir, false);
+            ponerSensible(g_app->btnFormato, false);
+            ponerSensible(g_app->btnRedividir, false);
+            ponerSensible(g_app->campoEtiqueta, false);
+            ponerSensible(g_app->btnAbrir, true);
+        }
+        else
+        {
+            gtk_button_set_label(GTK_BUTTON(g_app->btnCapturar), "● CAPTURAR CINTA");
+            ponerClase(g_app->btnCapturar, "btn-primario", true);
+            ponerClase(g_app->btnCapturar, "btn-peligro", false);
+            ponerSensible(g_app->btnCapturar, true);
+            gtk_button_set_label(GTK_BUTTON(g_app->btnPausa), "Pausa");
+            ponerSensible(g_app->btnPausa, true);
+            ponerSensible(g_app->btnRebobinar, true);
+            ponerSensible(g_app->btnAtras, true);
+            ponerSensible(g_app->btnParar, true);
+            ponerSensible(g_app->btnPlay, true);
+            ponerSensible(g_app->btnAdelantar, true);
+            ponerSensible(g_app->btnElegir, true);
+            ponerSensible(g_app->btnFormato, true);
+            ponerSensible(g_app->btnRedividir, true);
+            ponerSensible(g_app->campoEtiqueta, true);
+            ponerSensible(g_app->btnAbrir, true);
+        }
+
     }
 
     // Estado de la cabecera

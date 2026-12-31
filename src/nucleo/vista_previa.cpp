@@ -135,8 +135,6 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("-hide_banner");
     args.push_back("-loglevel");
     args.push_back("quiet");
-    args.push_back("-threads");
-    args.push_back("1");
     args.push_back("-probesize");
     args.push_back("262144");
     args.push_back("-analyzeduration");
@@ -149,8 +147,8 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("-vf");
     char filtro[256];
     snprintf(filtro, sizeof(filtro),
-             "scale=iw*sar:ih,scale=%d:%d:force_original_aspect_ratio=decrease,"
-             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1",
+             "fps=15,scale=iw*sar:ih,scale=%d:%d:force_original_aspect_ratio=decrease,"
+             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
              VistaPrevia::kAncho, VistaPrevia::kAlto, VistaPrevia::kAncho, VistaPrevia::kAlto);
     args.push_back(filtro);
     args.push_back("-pix_fmt");
@@ -272,10 +270,25 @@ void VistaPrevia::detener()
     Impl &x = *impl_;
     if (x.pid < 0 && !x.hiloLectura.joinable() && !x.hiloEscritura.joinable()) return;
 
-    // 1. Terminar ffmpeg para desbloquear posibles lecturas/escrituras.
+    // 1. Terminar ffmpeg. SIGTERM puede quedarse pendiente si ffmpeg está bloqueado
+    //    leyendo stdin; se espera 200 ms y, si no termina, se usa SIGKILL.
     if (x.pid > 0)
     {
-        kill(x.pid, SIGTERM);
+        const pid_t pid = x.pid;
+        kill(pid, SIGTERM);
+        int estado = 0;
+        bool recogido = false;
+        for (int i = 0; i < 20 && !recogido; i++)
+        {
+            if (waitpid(pid, &estado, WNOHANG) == pid) { recogido = true; break; }
+            usleep(10000);   // 10 ms × 20 = 200 ms como máximo
+        }
+        if (!recogido)
+        {
+            kill(pid, SIGKILL);
+            waitpid(pid, &estado, 0);
+        }
+        x.pid = -1;
     }
     // 2. Cerrar la cola.
     {
@@ -283,18 +296,12 @@ void VistaPrevia::detener()
         x.cerrada = true;
     }
     x.cv.notify_all();
-    // 3. Despertar al escritor si estaba esperando y unirse a ambos hilos.
+    // 3. Unir los hilos: al haber desaparecido ffmpeg, read/write se desbloquean.
     if (x.hiloEscritura.joinable()) x.hiloEscritura.join();
     if (x.hiloLectura.joinable()) x.hiloLectura.join();
-    // 4. Cerrar descriptores y recoger al hijo.
+    // 4. Cerrar descriptores.
     if (x.fdEntrada >= 0) { close(x.fdEntrada); x.fdEntrada = -1; }
     if (x.fdSalida >= 0) { close(x.fdSalida); x.fdSalida = -1; }
-    if (x.pid > 0)
-    {
-        int estado = 0;
-        waitpid(x.pid, &estado, 0);
-        x.pid = -1;
-    }
     x.activa.store(false);
 }
 
