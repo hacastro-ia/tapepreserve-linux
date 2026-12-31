@@ -16,6 +16,10 @@ static std::string decimal(double v, int dec = 3)
 {
     char b[64];
     snprintf(b, sizeof(b), "%.*f", dec, v);
+    // El separador decimal de snprintf depende del locale (en español es ',').
+    // El JSON debe usar siempre '.', así que se normaliza aquí.
+    for (char *p = b; *p; ++p)
+        if (*p == ',') *p = '.';
     return b;
 }
 
@@ -56,6 +60,7 @@ std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDi
     j += "{\n";
     j += "  \"version\": 1,\n";
     j += "  \"generado\": \"" + escaparJson(fechaIsoLocal()) + "\",\n";
+    j += "  \"sha256sums\": \"" + escaparJson(res.ruta_sha256sums) + "\",\n";
     j += "  \"etiqueta\": \"" + escaparJson(c.etiqueta) + "\",\n";
     j += "  \"formato\": \"" + std::string(formatoSlug(m.formato)) + "\",\n";
     j += "  \"opciones\": {\n";
@@ -129,6 +134,7 @@ std::string generarManifiestoJson(const ResultadoDivision &res, const OpcionesDi
         j += "      \"ruta\": \"" + escaparJson(e.ruta) + "\",\n";
         j += "      \"offset_maestro\": " + numero(e.offset_maestro) + ",\n";
         j += "      \"bytes\": " + numero(e.bytes) + ",\n";
+        j += "      \"bytes_archivo\": " + numero(e.bytes + e.prefijo_bytes) + ",\n";
         j += "      \"prefijo_pat_offset\": " + numero(e.prefijo_pat_offset) + ",\n";
         j += "      \"prefijo_pmt_offset\": " + numero(e.prefijo_pmt_offset) + ",\n";
         j += "      \"prefijo_bytes\": " + numero(e.prefijo_bytes) + ",\n";
@@ -176,6 +182,8 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
     t += "Archivo:             " + m.ruta + "\n";
     t += "Tamaño:              " + numero(m.bytes) + " bytes (" + humanSize(m.bytes) + ")\n";
     t += "SHA-256:             " + m.sha256 + "\n";
+    if (!res.ruta_sha256sums.empty())
+        t += "SHA256SUMS.txt:      " + res.ruta_sha256sums + "\n";
     t += "Duración:            " + duracionHMS(m.duracion_s) + " (" + decimal(m.duracion_s) + " s)\n";
     if (m.formato == FORMATO_DV)
     {
@@ -248,7 +256,10 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
             t += "    Fotogramas:           " + numero(e.fotogramas) + "\n";
         else
             t += "    GOPs (aprox.):        " + numero(e.gops) + "\n";
-        t += "    Tamaño:               " + numero(e.bytes) + " bytes (" + humanSize(e.bytes) + ")\n";
+        t += "    Tamaño:               " + numero(e.bytes + e.prefijo_bytes) + " bytes (" +
+             humanSize(e.bytes + e.prefijo_bytes) + ")\n";
+        if (e.prefijo_bytes > 0)
+            t += "    Bytes del rango en maestro: " + numero(e.bytes) + "\n";
         t += "    Causa del corte:     " + causaCorteHumana(e.causa_corte) + "\n";
         t += "    Rango en el maestro: offset=" + numero(e.offset_maestro) + "  bytes=" + numero(e.bytes) + "\n";
         if (m.formato == FORMATO_HDV)
@@ -286,6 +297,8 @@ std::string generarInformeTxt(const ResultadoDivision &res, const OpcionesDivisi
     t += "    sequence_header o GOP header). Los paquetes PAT/PMT que se anteponen\n";
     t += "    son copias literales de paquetes del propio maestro, sin modificar.\n";
     t += "  - Para volver a dividir la cinta no hace falta recapturar: se lee el maestro.\n";
+    t += "  - SHA256SUMS.txt contiene las sumas del maestro y de todas las escenas:\n";
+    t += "    cd <carpeta> && sha256sum -c SHA256SUMS.txt\n";
     t += "  - Este informe se puede regenerar; el maestro y su SHA-256 son la referencia.\n";
     return t;
 }

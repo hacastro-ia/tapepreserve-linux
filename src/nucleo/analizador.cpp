@@ -367,14 +367,18 @@ bool analizar_maestro(const std::string &ruta, Formato formato, std::string *tex
                 if (havePrevFecha) { anterior.haveDate = true; anterior.year = prevFecha.year; anterior.month = prevFecha.month; anterior.day = prevFecha.day; anterior.hour = prevFecha.hour; anterior.minute = prevFecha.minute; anterior.second = prevFecha.second; }
                 if (havePrevTc) { anterior.haveTc = true; anterior.tcH = prevTc.tcH; anterior.tcM = prevTc.tcM; anterior.tcS = prevTc.tcS; anterior.tcF = prevTc.tcF; }
                 tapecap::HdvStats tmp = parser.Stats();
-                double fpsActual = (tmp.haveSeq && tmp.frameRate > 0) ? tmp.frameRate : 25.0;
+                const bool hayFps = (tmp.haveSeq && tmp.frameRate > 0);
+                double fpsActual = hayFps ? tmp.frameRate : 25.0;
                 int fpsNominal = fpsActual > 26.0 ? 30 : 25;
                 long long fe = (long long)std::max<uint64_t>(1, cuadrosDesdeMeta);
                 std::string causa;
                 bool corte = false;
-                if ((anterior.haveDate && m.haveDate) || (anterior.haveTc && m.haveTc))
-                    corte = cortarPorMeta(anterior, m, 2.0, 2, fpsNominal, fe, (double)fe / fpsActual, &causa);
-                if (!corte && m.sceneStart && !ultimaMetaLeida.sceneStart) { corte = true; causa = "inicio_escena"; }
+                if (hayFps)
+                {
+                    if ((anterior.haveDate && m.haveDate) || (anterior.haveTc && m.haveTc))
+                        corte = cortarPorMeta(anterior, m, 2.0, 2, fpsNominal, fe, (double)fe / fpsActual, &causa);
+                    if (!corte && m.sceneStart && !ultimaMetaLeida.sceneStart) { corte = true; causa = "inicio_escena"; }
+                }
                 if (corte)
                 {
                     char b[320];
@@ -408,7 +412,9 @@ bool analizar_maestro(const std::string &ruta, Formato formato, std::string *tex
     }
     out += "PID de vídeo: " + hexPid(videoPid) + "\n";
     out += "PID AUX:      " + hexPid(auxPid) + "\n";
-    out += "Paquetes AUX (inicio de PES): " + std::to_string(auxPaquetes) + "\n";
+    out += "PES AUX recibidos: " + std::to_string(s.auxPackets) + "\n";
+    out += "AUX Sony A1 decodificados (formato dvgrab 3.5): " + std::to_string(s.auxSonyA1) + "\n";
+    out += "AUX decodificados con formato antiguo 0x63: " + std::to_string(s.auxLegacy) + "\n";
     out += "AUX con patrón 0x63/0xCx/0xFF: " + std::to_string(auxConAncla) + "\n";
     if (!primerAuxHex.empty()) out += "Primer AUX (64 bytes tras cabecera TS): " + primerAuxHex + "\n";
     out += "Secuencias (00 00 01 B3): " + std::to_string(seqES) + "\n";

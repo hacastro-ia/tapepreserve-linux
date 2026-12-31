@@ -106,35 +106,26 @@ static bool copiarPaqueteConHash(FILE *entrada, FILE *salida, uint64_t offset,
     return true;
 }
 
-static std::string baseNombreEscena(const tapecap::TapeMeta &m)
+static std::string baseNombreEscena(const std::string &etiquetaSegura, int numero, const tapecap::TapeMeta &m)
 {
-    char b[64];
+    char fecha[64];
     if (m.haveDate)
     {
-        snprintf(b, sizeof(b), "%04d-%02d-%02d_%02d-%02d-%02d",
+        snprintf(fecha, sizeof(fecha), "%04d-%02d-%02d_%02d-%02d-%02d",
                  m.year, m.month, m.day, m.hour, m.minute, m.second);
-        return b;
     }
-    if (m.haveTc)
+    else if (m.haveTc)
     {
-        snprintf(b, sizeof(b), "TC-%02d-%02d-%02d-%02d", m.tcH, m.tcM, m.tcS, m.tcF);
-        return b;
+        snprintf(fecha, sizeof(fecha), "sin-fecha_TC-%02d-%02d-%02d-%02d",
+                 m.tcH, m.tcM, m.tcS, m.tcF);
     }
-    return "sin-fecha";
-}
-
-static std::string nombreUnico(const std::string &base, const std::string &ext, std::set<std::string> *usados)
-{
-    std::string nombre = base + ext;
-    int sufijo = 2;
-    while (usados->count(nombre))
+    else
     {
-        char b[32];
-        snprintf(b, sizeof(b), "_%03d", sufijo++);
-        nombre = base + b + ext;
+        snprintf(fecha, sizeof(fecha), "sin-fecha");
     }
-    usados->insert(nombre);
-    return nombre;
+    char b[512];
+    snprintf(b, sizeof(b), "%s_escena-%03d_%s", etiquetaSegura.c_str(), numero, fecha);
+    return b;
 }
 
 static bool cerrarSalida(FILE *f)
@@ -299,7 +290,17 @@ static bool escanearDv(const std::string &ruta, const OpcionesDivision &op,
             }
 
             if (!actual.meta.haveDate && m.haveDate)
-                actual.meta = m;
+            {
+                actual.meta.haveDate = true;
+                actual.meta.year = m.year; actual.meta.month = m.month; actual.meta.day = m.day;
+                actual.meta.hour = m.hour; actual.meta.minute = m.minute; actual.meta.second = m.second;
+            }
+            if (!actual.meta.haveTc && m.haveTc)
+            {
+                actual.meta.haveTc = true;
+                actual.meta.tcH = m.tcH; actual.meta.tcM = m.tcM;
+                actual.meta.tcS = m.tcS; actual.meta.tcF = m.tcF;
+            }
             if (actual.tc_inicio.empty() && m.haveTc)
                 actual.tc_inicio = metaTimecode(m);
             if (m.haveTc)
@@ -543,23 +544,30 @@ static bool escanearHdv(const std::string &ruta, const OpcionesDivision &op,
                 if (havePrevTc)    copiarMetaTc(prevTc, &anterior);
 
                 tapecap::HdvStats tmp = parser.Stats();
-                double fpsActual = (tmp.haveSeq && tmp.frameRate > 0) ? tmp.frameRate : 25.0;
+                const bool hayFps = (tmp.haveSeq && tmp.frameRate > 0);
+                double fpsActual = hayFps ? tmp.frameRate : 25.0;
                 int fpsNominal = fpsActual > 26.0 ? 30 : 25;
                 long long fotEsperados = (long long)std::max<uint64_t>(1, cuadrosDesdeMeta);
                 double segEsperados = (double)fotEsperados / fpsActual;
 
                 std::string causa;
                 bool corte = false;
-                if ((anterior.haveDate && m.haveDate) || (anterior.haveTc && m.haveTc))
+                // Si aún no se ha visto el primer sequence_header no se conoce la
+                // cadencia (25/30) y un AUX inicial podría dar un falso salto de
+                // timecode: se espera a tener fps conocidos.
+                if (hayFps)
                 {
-                    corte = cortarPorMeta(anterior, m, op.tolerancia_fecha_s, op.tolerancia_tc_frames,
-                                           fpsNominal, fotEsperados, segEsperados, &causa);
-                }
-                // Marca de inicio de escena del AUX de Sony: flanco de subida.
-                if (!corte && m.sceneStart && !ultimaMetaLeida.sceneStart)
-                {
-                    corte = true;
-                    causa = "inicio_escena";
+                    if ((anterior.haveDate && m.haveDate) || (anterior.haveTc && m.haveTc))
+                    {
+                        corte = cortarPorMeta(anterior, m, op.tolerancia_fecha_s, op.tolerancia_tc_frames,
+                                               fpsNominal, fotEsperados, segEsperados, &causa);
+                    }
+                    // Marca de inicio de escena del AUX de Sony: flanco de subida.
+                    if (!corte && m.sceneStart && !ultimaMetaLeida.sceneStart)
+                    {
+                        corte = true;
+                        causa = "inicio_escena";
+                    }
                 }
                 if (corte)
                 {
@@ -671,14 +679,32 @@ static bool escanearHdv(const std::string &ruta, const OpcionesDivision &op,
     for (size_t i = 0; i < cambios.size(); i++)
     {
         const CambioMeta &cm = cambios[i];
-        auto it = std::lower_bound(cuts.begin(), cuts.end(), cm.offset);
-        if (it == cuts.end())
+        if (cuts.empty())
         {
             res->avisos.push_back("Cambio de metadatos en el byte " + std::to_string(cm.offset) +
-                                   " sin GOP posterior donde cortar; no se dividió ahí.");
+                                   " sin fronteras de GOP donde cortar; no se dividió ahí.");
             continue;
         }
-        uint64_t corte = *it;
+        // Se corta en el último inicio de GOP <= al evento (el GOP que lo
+        // contiene). Así la escena nueva empieza en una frontera de GOP con
+        // sequence_header y nunca se corta a mitad de GOP.
+        auto it = std::upper_bound(cuts.begin(), cuts.end(), cm.offset);
+        uint64_t corte;
+        if (it == cuts.begin())
+        {
+            corte = cuts.front();
+            if (corte > cm.offset)
+            {
+                res->avisos.push_back("Cambio de metadatos en el byte " + std::to_string(cm.offset) +
+                                       " anterior al primer GOP; se corta en el primer GOP (byte " +
+                                       std::to_string(corte) + ").");
+            }
+        }
+        else
+        {
+            --it;
+            corte = *it;
+        }
         if (corte <= puntos.back().offset)
         {
             // Dos cambios caen en el mismo GOP: se conserva el primero.
@@ -852,7 +878,7 @@ bool procesar_maestro(const std::string &ruta_maestro, Formato formato,
         return false;
     }
 
-    std::set<std::string> usados;
+    const std::string etiquetaArchivo = sanitizarEtiqueta(captura.etiqueta);
     const std::string ext = (formato == FORMATO_DV) ? ".dv" : ".m2t";
     const uint64_t totalBytes = res.maestro.bytes;
     const double totalDur = res.maestro.duracion_s;
@@ -884,7 +910,7 @@ bool procesar_maestro(const std::string &ruta_maestro, Formato formato,
             e.duracion_estimada = true;
         }
 
-        e.archivo = nombreUnico(baseNombreEscena(b.meta), ext, &usados);
+        e.archivo = baseNombreEscena(etiquetaArchivo, e.numero, b.meta) + ext;
         e.ruta = carpetaEscenas + "/" + e.archivo;
 
         bool escrito = false;
@@ -909,10 +935,31 @@ bool procesar_maestro(const std::string &ruta_maestro, Formato formato,
     res.captura = captura;
 
     // Rutas de salida de informes (nombre de archivo saneado; la etiqueta visible se conserva)
-    const std::string etiquetaArchivo = sanitizarEtiqueta(captura.etiqueta);
     res.ruta_manifiesto   = carpeta_cinta + "/" + etiquetaArchivo + ".cinta.json";
     res.ruta_informe_txt  = carpeta_cinta + "/informe_" + etiquetaArchivo + ".txt";
     res.ruta_informe_json = carpeta_cinta + "/informe_" + etiquetaArchivo + ".json";
+    res.ruta_sha256sums   = carpeta_cinta + "/SHA256SUMS.txt";
+
+    // Sumas SHA-256 de todos los archivos de preservación (maestro + escenas),
+    // en formato compatible con:  cd <carpeta_cinta> && sha256sum -c SHA256SUMS.txt
+    {
+        std::string sumas;
+        std::string maestroRel = ruta_maestro;
+        const std::string prefijoCarpeta = carpeta_cinta + "/";
+        if (maestroRel.compare(0, prefijoCarpeta.size(), prefijoCarpeta) == 0)
+            maestroRel = maestroRel.substr(prefijoCarpeta.size());
+        sumas += res.maestro.sha256 + "  " + maestroRel + "\n";
+        for (size_t i = 0; i < res.escenas.size(); i++)
+        {
+            const Escena &e = res.escenas[i];
+            sumas += e.sha256 + "  escenas/" + e.archivo + "\n";
+        }
+        if (!escribirArchivoTexto(res.ruta_sha256sums, sumas, &err))
+        {
+            res.error = "No se pudo escribir SHA256SUMS.txt: " + err;
+            return false;
+        }
+    }
 
     const std::string json = generarManifiestoJson(res, opciones);
     const std::string txt  = generarInformeTxt(res, opciones);

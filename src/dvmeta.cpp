@@ -199,9 +199,81 @@ static void parseSeqHeader(const uint8_t *b, HdvStats *s)
     s->haveSeq       = true;
 }
 
-// Scan a Sony HDV-AUX PES body for the rec-date / rec-time / timecode packs.
-// Anchor: 0x63 ... (i+5) 0xC0..0xC3 ... (i+10) 0xFF.
-static bool scanAux(const uint8_t *b, int len, TapeMeta *out)
+// Reads `bits` bits using the same bit numbering as dvgrab's GETBITS macro
+// (iec13818-1.h): the offset is a bit index from the most significant bit of
+// data[0]; each step consumes the low bits of the current byte.
+static unsigned getBitsSonyA1(const uint8_t *data, int len, int offset, int bits)
+{
+    unsigned long value = 0;
+    while (bits > 0)
+    {
+        const int pos = offset / 8;
+        const int avail = 8 - (offset % 8);
+        const uint8_t byte = (pos >= 0 && pos < len) ? data[pos] : 0;
+        const uint8_t masked = (uint8_t)(byte & ((1u << avail) - 1u));
+        if (bits > avail)      value += (unsigned long)masked << (bits - avail);
+        else if (bits < avail) value += (unsigned long)masked >> (avail - bits);
+        else                    value += masked;
+        offset += avail;
+        bits -= avail;
+    }
+    return (unsigned)value;
+}
+
+// Formato real del flujo AUX Sony A1 que emite la Sony HVR-Z1J (y que
+// decodifica dvgrab 3.5 en SonyA1::SonyA1): el payload incluye la cabecera
+// PES privada 00 00 01 BF len(2) y los campos van en BCD a posiciones fijas.
+// Verificado con dvgrab -debug sonya1 sobre los maestros reales de la cámara.
+static bool scanSonyA1(const uint8_t *payload, int len, TapeMeta *out)
+{
+    if (len < 50) return false;
+    if (payload[0] != 0x00 || payload[1] != 0x00 || payload[2] != 0x01 || payload[3] != 0xbf)
+        return false;
+
+    const int frame  = bcd((uint8_t)getBitsSonyA1(payload, len, 298, 6));
+    const int tsec   = bcd((uint8_t)getBitsSonyA1(payload, len, 305, 7));
+    const int tmin   = bcd((uint8_t)getBitsSonyA1(payload, len, 313, 7));
+    const int thour  = bcd((uint8_t)getBitsSonyA1(payload, len, 322, 6));
+    const int day    = bcd((uint8_t)getBitsSonyA1(payload, len, 338, 6));
+    const int month  = bcd((uint8_t)getBitsSonyA1(payload, len, 347, 5));
+    const int yearb  = bcd((uint8_t)getBitsSonyA1(payload, len, 352, 8));
+    const int wsec   = bcd((uint8_t)getBitsSonyA1(payload, len, 369, 7));
+    const int wmin   = bcd((uint8_t)getBitsSonyA1(payload, len, 377, 7));
+    const int whour  = bcd((uint8_t)getBitsSonyA1(payload, len, 386, 6));
+    const int sceneBit = (int)getBitsSonyA1(payload, len, 394, 1);
+
+    if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+    if (thour > 23 || tmin > 59 || tsec > 59 || frame > 29) return false;
+
+    out->haveDate = true;
+    out->year = 2000 + yearb;
+    out->month = month;
+    out->day = day;
+    if (whour <= 23 && wmin <= 59 && wsec <= 59)
+    {
+        out->hour = whour;
+        out->minute = wmin;
+        out->second = wsec;
+    }
+    else
+    {
+        out->hour = 0;
+        out->minute = 0;
+        out->second = 0;
+    }
+    out->haveTc = true;
+    out->tcH = thour;
+    out->tcM = tmin;
+    out->tcS = tsec;
+    out->tcF = frame;
+    out->sceneStart = (sceneBit == 0);
+    return true;
+}
+
+// Formato antiguo basado en un ancla 0x63 (usado por otros flujos HDV Sony y
+// portado de iina-dv-timecode). Se conserva como respaldo cuando el formato
+// real de dvgrab no valida. Anchor: 0x63 ... (i+5) 0xC0..0xC3 ... (i+10) 0xFF.
+static bool scanAuxLegacy(const uint8_t *b, int len, TapeMeta *out)
 {
     for (int i = 0; i + 14 <= len; i++)
     {
@@ -368,10 +440,21 @@ void HdvTsParser::Feed(const uint8_t *p)
             p[payloadStart] == 0 && p[payloadStart + 1] == 0 &&
             p[payloadStart + 2] == 1 && p[payloadStart + 3] == 0xbf)
         {
-            const uint8_t *body = p + payloadStart + 6;
-            int bodyLen = TS - (payloadStart + 6);
+            stats_.auxPackets++;
             TapeMeta m;
-            if (scanAux(body, bodyLen, &m))
+            bool ok = scanSonyA1(p + payloadStart, TS - payloadStart, &m);
+            if (ok)
+            {
+                stats_.auxSonyA1++;
+            }
+            else
+            {
+                const uint8_t *body = p + payloadStart + 6;
+                const int bodyLen = TS - (payloadStart + 6);
+                ok = scanAuxLegacy(body, bodyLen, &m);
+                if (ok) stats_.auxLegacy++;
+            }
+            if (ok)
             {
                 meta_ = m;
                 have_ = true;
@@ -385,7 +468,11 @@ bool HdvTsParser::Latest(TapeMeta *out) const
     if (have_)
     {
         *out = meta_;
-        if (!out->haveTc && stats_.haveGopTc)
+        // El timecode del GOP header de MPEG-2 solo se usa como respaldo si el
+        // PMT no anuncia un flujo AUX Sony. Si hay AUX, esperamos su timecode
+        // real: no se debe inventar 00:00:00:00 antes del primer AUX (eso
+        // produciría un corte falso al llegar el primer paquete AUX).
+        if (!out->haveTc && !stats_.haveAux && stats_.haveGopTc)
         {
             out->haveTc = true;
             out->tcH = stats_.gopTcH; out->tcM = stats_.gopTcM;
@@ -393,7 +480,7 @@ bool HdvTsParser::Latest(TapeMeta *out) const
         }
         return true;
     }
-    if (stats_.haveGopTc)
+    if (!stats_.haveAux && stats_.haveGopTc)
     {
         TapeMeta m;
         m.haveTc = true;

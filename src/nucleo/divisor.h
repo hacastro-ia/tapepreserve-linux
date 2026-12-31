@@ -15,7 +15,7 @@ namespace tp {
 struct Escena
 {
     int numero = 0;
-    std::string archivo;                 // solo el nombre, p. ej. "2005-07-14_18-32-05.dv"
+    std::string archivo;                 // solo el nombre, p. ej. "Cinta_escena-001_2005-07-14_18-32-05.dv"
     std::string ruta;                    // ruta completa
     uint64_t offset_maestro = 0;        // inicio del rango contiguo en el maestro
     uint64_t bytes = 0;                 // tamaño del rango contiguo copiado del maestro
@@ -110,6 +110,7 @@ struct ResultadoDivision
     std::string ruta_manifiesto;
     std::string ruta_informe_txt;
     std::string ruta_informe_json;
+    std::string ruta_sha256sums;
 };
 
 // Lee un maestro (DV o HDV), detecta escenas por metadatos, escribe las escenas

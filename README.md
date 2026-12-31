@@ -195,16 +195,22 @@ alternativas `t64` en Ubuntu 24.04 / Linux Mint 22) y recomienda `ffmpeg`.
    `.deb`).
 4. En **CÁMARA** deben aparecer el modelo, el fabricante, el nodo FireWire real
    (`/dev/fwN`), el GUID, el formato detectado y el estado.
-5. Elige la **etiqueta de la cinta**, la **carpeta de destino** (`Elegir…`) y el
+5. La **vista previa en vivo** funciona como un segundo monitor incluso sin
+   capturar: en modo cámara muestra el directo y en modo VTR muestra la imagen al
+   pulsar **Reproducir** (o rebobinar/adelantar), sin crear archivos. Al empezar
+   una captura el monitor se detiene y la vista previa pasa a alimentarse del
+   maestro en crecimiento; al terminar la captura el monitor se reanuda solo.
+6. Elige la **etiqueta de la cinta**, la **carpeta de destino** (`Elegir…`) y el
    **formato** (`Automático → DV / Digital8 → HDV`).
-6. Pulsa **● CAPTURAR CINTA**.
-7. Al terminar la cinta, pulsa **■ DETENER CAPTURA**.
-8. Espera a «Listo: captura y división terminadas.».
+7. Pulsa **● CAPTURAR CINTA**.
+8. Al terminar la cinta, pulsa **■ DETENER CAPTURA**.
+9. Espera a «Listo: captura y división terminadas.».
 
-> **Importante:** la vista previa y los datos en vivo de la tira LCD (timecode,
-> fecha/hora de grabación, duración, tamaño, errores) aparecen **al empezar la
-> captura** con `● CAPTURAR CINTA`. Los botones de transporte en reposo mueven la
-> cinta, pero no inician la captura ni la vista previa. La vista previa tampoco se
+> **Importante:** los datos en vivo de la tira LCD (timecode, fecha/hora de
+> grabación, duración, tamaño, errores) se actualizan tanto durante el monitor en
+> vivo como durante la captura. El monitor usa dvgrab en modo interactivo sin
+> enviar `c` y con `-nostop`, escribiendo en stdout para ffmpeg (no crea archivos y
+> no mueve la cinta al arrancar: al arrancar pausa la cinta). La vista previa no se
 > muestra si `ffmpeg` no está instalado.
 
 ### Controles de cinta
@@ -246,27 +252,42 @@ dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_
     ├── maestro/
     │   └── MAESTRO_<Etiqueta>_<AAAAMMDD-HHMMSS>.dv | .m2t
     ├── escenas/
-    │   ├── AAAA-MM-DD_HH-MM-SS.dv | .m2t
+    │   ├── <Etiqueta>_escena-001_AAAA-MM-DD_HH-MM-SS.dv | .m2t
+    │   ├── <Etiqueta>_escena-002_sin-fecha_TC-HH-MM-SS-FF.dv | .m2t
     │   └── ...
     ├── <Etiqueta>.cinta.json
     ├── informe_<Etiqueta>.txt
     ├── informe_<Etiqueta>.json
+    ├── SHA256SUMS.txt
     └── captura.txt
 ```
 
 - El **maestro** es la copia completa y sin modificar de la cinta.
 - Las **escenas** son copias literales de rangos de bytes del maestro, sin
-  recodificar:
+  recodificar, nombradas con la etiqueta de la cinta, el número de escena y la
+  fecha/hora de grabación (si no hay fecha se usa `sin-fecha`, y si hay
+  timecode se añade `_TC-HH-MM-SS-FF`):
   - DV: límite de fotograma DV (120000 o 144000 bytes).
   - HDV: límite de GOP (inicio de PES de vídeo con `sequence_header` o
     `GOP header`), copiando paquetes TS completos. Si hace falta, se anteponen
     los paquetes PAT y PMT originales del maestro, sin modificar ningún byte.
+    Los cortes se colocan en el último inicio de GOP anterior o igual al evento
+    detectado (nunca a mitad de GOP).
+- **Metadatos**: en HDV Sony se decodifica el flujo privado AUX A1 con el
+  mismo formato que `dvgrab 3.5` (`SonyA1`, campos BCD a offsets fijos desde
+  el payload PES); se conserva el formato antiguo basado en `0x63` como
+  respaldo. En DV se leen los packs VAUX de fecha/hora (`0x62`/`0x63`) y el
+  timecode del Subcode (`0x13`).
 - Las capturas existentes no se sobrescriben: si la carpeta ya existe se añade
   `_2`, `_3`, … y nunca se reemplaza un maestro existente.
 - El informe final incluye tamaño, SHA-256, duración, formato, fecha/hora y
   timecode inicial/final, errores de dvgrab/CC, espacio libre antes y después,
   motivo de parada, lista de escenas con rangos exactos y SHA-256 de cada una.
-- **Volver a dividir** vuelve a generar las escenas desde el maestro sin capturar.
+- `SHA256SUMS.txt` contiene las sumas del maestro y de todas las escenas en
+  formato compatible con `sha256sum -c SHA256SUMS.txt` desde la carpeta de la
+  cinta.
+- **Volver a dividir** vuelve a generar las escenas desde el maestro sin capturar
+  y sin modificar el maestro.
 
 ### Aviso de espacio libre
 
@@ -281,11 +302,31 @@ dvgrab -interactive -card <puerto> -guid <guid> -format raw|hdv -s 0 -F 0 <ruta_
 ### Vista previa
 
 - Se lee en **solo lectura** el maestro que dvgrab va creando.
-- Un proceso `ffmpeg` aparte decodifica DV/MPEG-TS y entrega fotogramas de
-  560×315 a GTK, limitados a 15 fps.
+- Un proceso `ffmpeg` aparte decodifica DV/MPEG-TS y entrega fotogramas RGB de
+  560×315 a GTK a la cadencia nativa del flujo (25 o 29,97 fps, `-pix_fmt
+  rgb24`). En HDV se usa un solo escalado (1440×1080 → 560×315, aspecto 16:9);
+  en DV se respeta el SAR y se encaja con bandas negras.
+- La alimentación HDV es continua (paquetes TS completos según van llegando, sin
+  esperar al final del GOP): así la imagen no llega a ráfagas. Si al empezar un
+  GOP la cola no tiene hueco para un GOP completo, se descarta ese GOP entero,
+  nunca un paquete TS suelto a mitad de GOP. En DV se empujan fotogramas
+  completos.
 - Si `ffmpeg` no está instalado, la aplicación lo indica y la captura sigue igual.
-- La cola de vista previa es acotada (8 MB): si se llena, se descartan datos solo
-  de la vista previa, nunca la captura.
+- La cola de vista previa es acotada (4 MB): si se llena, se descartan datos solo
+  de la vista previa, nunca la captura. Si ffmpeg termina inesperadamente se
+  registra y se reinicia sin afectar a la captura.
+- La interfaz guarda siempre el último fotograma recibido y lo pinta en el
+  bucle GTK, de modo que no se queda con un fotograma viejo si llegan varios
+  seguidos.
+- Al detener la captura se envía `SIGTERM` a ffmpeg y, si no termina en 200 ms,
+  `SIGKILL`, esperando y recogiendo el proceso (sin zombis).
+- **Monitor en vivo sin captura:** mientras no hay captura ni redivisión, la
+  aplicación mantiene un `dvgrab -interactive -nostop -card N -guid GUID -format
+  raw|hdv -` pasivo que escribe el flujo en stdout (sin archivos) y lo reenvía a
+  ffmpeg. También actualiza el timecode y la fecha/hora de la tira LCD. Se detiene
+  al iniciar una captura y se vuelve a lanzar al terminar. En modo monitor el
+  campo TAMAÑO de la LCD muestra `EN VIVO` (no se escribe nada en disco); durante
+  la captura muestra el tamaño legible y los bytes exactos en dos líneas.
 
 ---
 
@@ -327,8 +368,15 @@ make probar
 - HDV TS sintético de 10 GOPs y 2 escenas: detección de streams, corte en
   frontera de GOP, prefijo PAT/PMT literal, alineación a 188 bytes y copia byte a
   byte.
-- Re-división sin modificar el maestro (SHA-256 antes y después) y lectura de
-  `captura.txt`.
+- HDV con el **payload AUX real de una Sony HVR-Z1J** (bytes reales del flujo):
+  fecha `2006-01-01 06:22:41`, timecode `00:06:25:18`, `sceneStart`, y corte
+  por cambio de grabación en un inicio de GOP.
+- HDV con cambio solo de fecha y timecode continuo, y HDV con marca de inicio de
+  escena (`sceneStart`).
+- Nombres de escena con etiqueta + número + fecha, y respaldos
+  `sin-fecha_TC-...` / `sin-fecha`.
+- Re-división sin modificar el maestro (SHA-256 antes y después), lectura de
+  `captura.txt` y contenido de `SHA256SUMS.txt`.
 - Argumentos de dvgrab (`-interactive -card N -guid GUID -format raw|hdv -s 0 -F 0`)
   y lectura de sus líneas de estado/advertencias.
 
@@ -362,27 +410,54 @@ que dvgrab simuló la captura y que se generaron 2 escenas y el informe.
 
 ## Estado de verificación
 
-Probado en **GitHub Actions sobre Ubuntu real (Linux, GCC, GTK 3)** con la
-simulación de cámara/dvgrab:
+Probado en este entorno (Linux Mint 22.3 x86_64, GCC, GTK 3, dvgrab 3.5):
 
 - `make probar`: **TODO OK (0 fallo(s))**.
-- `make sonda app`: compila y enlaza con GCC + GTK 3 reales.
+- `make sonda app`: compila y enlaza sin errores.
 - `tests/simulacion/probar_simulacion.sh`: **SIMULACIÓN OK** — maestro `.dv` con
-  2 escenas y maestro `.m2t` con 2 escenas.
-- `tests/simulacion/probar_gtk_simulacion.sh`: **GTK SIMULACIÓN OK** — la app
-  inicia la captura simulada, la detiene, genera 2 escenas y el informe, y
-  permanece viva.
-- `make instalador`: genera `build/tapepreserve_0.4.0_amd64.deb`.
-- Arranque de la interfaz GTK bajo `Xvfb`: permanece abierta.
+  2 escenas y maestro `.m2t` con 2 escenas usando el layout AUX real de dvgrab.
+- Maestros reales de **Sony HVR-Z1J HDV-VCR** en `~/TapePreserve` leídos en
+  solo lectura: `./build/sonda analizar` muestra fecha/hora y timecode reales
+  (`2006-01-01 06:22:41`, timecode `00:06:25:18`, etc.), y la división de una
+  copia del maestro de 56 s (`MAESTRO_Cinta_20261231-044124.m2t`) produce
+  **5 escenas** con cortes en inicios de GOP, sin cambios en el SHA-256 del
+  maestro y con `sha256sum -c SHA256SUMS.txt` correcto.
+- **Captura real con la Sony HVR-Z1J HDV-VCR** detectada en `/dev/fw1` (el
+  motor la selecciona y pasa `-card 0 -guid 8004601048313ea -format hdv`):
+  - `./build/sonda capturar --segundos 15 --formato auto --etiqueta diagnostico
+    --destino ~/PruebasCintas`: maestro HDV de 42.734.092 bytes, primera fecha
+    `2006-01-01 06:35:50`, primer timecode `00:07:27:24`, 132 paquetes AUX
+    Sony A1 decodificados, 1 discontinuidad y **2 escenas**; informe, manifiesto
+    y `SHA256SUMS.txt` verificados con `sha256sum -c`.
+  - `./build/sonda capturar --segundos 5`: captura de 5,038 s (la duración se
+    cuenta desde que dvgrab confirma `Capture Started`).
+  - Interfaz GTK real con la cámara: captura, pausa, reanudar y detener; la app
+    sigue viva, el LCD muestra timecode/fecha/duración/tamaño/libre/errores en
+    vivo y se generan las 2 escenas, el informe, el manifiesto y
+    `SHA256SUMS.txt` (JSON válido, escenas literales y `sha256sum -c` correcto).
+  - Medición del motor y la vista previa con la cámara real: 177 fotogramas en
+    6,1 s (~29 fps), `560×315` RGB24, 0 descartes, 0 procesos ffmpeg/dvgrab
+    restantes y 0 zombis al terminar.
+  - Monitor en vivo sin capturar con la cámara real: al pulsar Reproducir la
+    vista previa muestra la imagen y el LCD actualiza timecode/fecha; al pulsar
+    CAPTURAR CINTA se detiene el monitor y captura dvgrab; al terminar se relanza
+    el monitor automáticamente. Cierre ordenado sin procesos sobrantes.
+- Vista previa medida con la interfaz real: antes se actualizaba a ráfagas
+  (38 imágenes distintas en 100 muestras a 10 fps); tras el cambio, 100 de 100
+  muestras distintas (actualización continua, sin saltos de varios fotogramas).
+- `tests/simulacion/probar_gtk_simulacion.sh`: **GTK SIMULACIÓN OK** con
+  `xvfb` y `xdotool` (inicio con clic, detención, 2 escenas, informe y
+  aplicación viva).
+- `make instalador` e instalación con
+  `sudo apt install ./build/tapepreserve_0.4.0_amd64.deb`: paquete `0.4.0`
+  instalado y el binario `/usr/bin/tapepreserve` arranca como usuario normal.
+- Regla udev `/etc/udev/rules.d/60-tapepreserve-firewire.rules` creada y usuario
+  añadido al grupo `video`; `/dev/fw*` queda `root:video 0660`.
 
-**Pendiente de probar en tu Linux Mint con hardware real:**
+**Pendiente en la sesión gráfica del usuario:**
 
-- Compilar y ejecutar en tu versión exacta de Mint (`make app`).
-- Capturar con tu cámara **Sony HVR-Z1J HDV-VCR** conectada al nodo real
-  (`/dev/fw1` u otro).
-- Verificar en vivo timecode, fecha/hora, duración, tamaño, vista previa y
-  división de escenas con cintas reales.
-- Instalar el `.deb` y abrir la aplicación desde el menú.
+- Cerrar sesión y volver a entrar para que el grupo `video` se aplique a la
+  sesión gráfica (en la sesión actual se probó con `sg video`).
 
 Si algo falla en tu Mint, envía el texto completo de los comandos y de la
 terminal; la aplicación imprime el registro con el prefijo `[TapePreserve]`.
@@ -394,9 +469,10 @@ terminal; la aplicación imprime el registro con el prefijo `[TapePreserve]`.
 - La detección automática de formato consulta por AV/C el modo de señal de
   salida (opcode `0x78`, el mismo método que usa dvgrab). Algunas cámaras pueden
   reportar mal o no responder: elige `DV / Digital8` o `HDV` manualmente.
-- En HDV, el stream de metadatos AUX que se interpreta es el de Sony. Cámaras
-  HDV JVC/Canon que no incluyan ese flujo no darán fecha/timecode y no se
-  cortarán automáticamente.
+- En HDV Sony se interpreta el flujo AUX A1: primero el formato real de
+  dvgrab 3.5 (`SonyA1`, verificado en la HVR-Z1J) y como respaldo el formato
+  antiguo basado en `0x63`. Cámaras HDV JVC/Canon que no incluyan ese flujo AUX
+  solo tendrán el timecode del GOP header si el PMT no anuncia AUX.
 - La duración por escena HDV es estimada; los rangos de bytes del maestro son
   exactos.
 - Si el disco de destino es FAT32 se avisa; usa ext4, btrfs, xfs, etc.

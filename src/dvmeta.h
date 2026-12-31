@@ -75,6 +75,14 @@ struct HdvStats
     // Timecode del GOP header de MPEG-2 (respaldo si no hay AUX).
     bool   haveGopTc      = false;
     int    gopTcH = 0, gopTcM = 0, gopTcS = 0, gopTcF = 0;
+
+    // Diagnóstico del flujo AUX privado de Sony.
+    //   auxPackets: paquetes AUX con inicio de PES recibidos.
+    //   auxSonyA1:  decodificados con el formato real de dvgrab 3.5 (SonyA1).
+    //   auxLegacy:  decodificados con el formato antiguo basado en 0x63.
+    unsigned long long auxPackets = 0;
+    unsigned long long auxSonyA1  = 0;
+    unsigned long long auxLegacy  = 0;
 };
 
 // Parse one raw DV frame (DIF). Fills whatever it finds into *out and returns
@@ -91,6 +99,8 @@ public:
     void Feed(const uint8_t *pkt188);
     bool Latest(TapeMeta *out) const;   // false until something has been decoded
     HdvStats Stats() const { return stats_; }
+    int VideoPid() const { return videoPid_; }
+    int AuxPid() const { return auxPid_; }
 
 private:
     int  pmtPid_   = -1;

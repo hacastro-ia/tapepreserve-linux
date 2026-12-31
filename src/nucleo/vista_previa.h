@@ -36,10 +36,12 @@ public:
     void detener();
     bool activa() const;
 
-    // Se llama desde el hilo de captura. Nunca espera: si no puede bloquear el
-    // mutex o no hay hueco, descarta los datos de vista previa.
-    void empujar(const unsigned char *datos, size_t n);
-
+    // Se llama desde el hilo lector del maestro. Nunca bloquea a dvgrab: si no
+    // hay hueco suficiente devuelve false y el llamador decide descartar la
+    // unidad completa (fotograma DV o GOP HDV).
+    bool empujar(const unsigned char *datos, size_t n);
+    size_t espacioLibre() const;
+    void registrarDescarte();
     unsigned long long descartados() const;
 
     // Busca un ffmpeg ejecutable: ruta preferida, variable TAPEPRESERVE_FFMPEG,

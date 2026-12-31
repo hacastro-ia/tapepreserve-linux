@@ -27,18 +27,21 @@ struct VistaPrevia::Impl
 {
     enum
     {
-        kCapacidad = 32 * 1024 * 1024,
-        kBytesFotograma = VistaPrevia::kAncho * VistaPrevia::kAlto * 4
+        // Cola acotada: en HDV un GOP pesa ~1,5-1,7 MB, así que 4 MB son
+        // ~2 GOPs (poca latencia) y en DV ~1 s de vídeo.
+        kCapacidad = 4 * 1024 * 1024,
+        kBytesFotograma = VistaPrevia::kAncho * VistaPrevia::kAlto * 3   // RGB24
     };
 
     std::vector<unsigned char> buf;
     size_t head = 0;
     size_t count = 0;
-    std::mutex mtx;
+    mutable std::mutex mtx;
     std::condition_variable cv;
     bool cerrada = true;
     std::atomic<unsigned long long> descartados{0};
     std::atomic<bool> activa{false};
+    std::atomic<bool> fallo{false};
 
     std::thread hiloEscritura;
     std::thread hiloLectura;
@@ -49,6 +52,13 @@ struct VistaPrevia::Impl
 
     Impl() : buf(kCapacidad) {}
 };
+
+static void marcarCloexec(int fd)
+{
+    if (fd < 0) return;
+    const int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0) fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
 
 VistaPrevia::VistaPrevia() : impl_(new Impl()) {}
 
@@ -130,6 +140,13 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
         return false;
     }
 
+    // Los descriptores de la vista previa no deben heredarse en dvgrab ni en
+    // ningún otro proceso que se lance después (dup2() limpia CLOEXEC en 0/1/2).
+    marcarCloexec(pipeIn[0]);
+    marcarCloexec(pipeIn[1]);
+    marcarCloexec(pipeOut[0]);
+    marcarCloexec(pipeOut[1]);
+
     std::vector<std::string> args;
     args.push_back(ff);
     args.push_back("-hide_banner");
@@ -145,18 +162,29 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("pipe:0");
     args.push_back("-an");
     args.push_back("-vf");
-    char filtro[256];
-    snprintf(filtro, sizeof(filtro),
-             "scale=iw*sar:ih:flags=fast_bilinear,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-             "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
-             VistaPrevia::kAncho, VistaPrevia::kAlto, VistaPrevia::kAncho, VistaPrevia::kAlto);
+    char filtro[512];
+    // Se conserva la cadencia nativa del flujo (25/29,97 fps) para que la
+    // imagen sea fluida. En HDV el flujo almacenado es 1440x1080 (4:3) con SQ
+    // pixel 4:3, es decir, 16:9: un solo escalado a 560x315 da el aspecto
+    // correcto y gasta bastante menos CPU. En DV se respeta el SAR y se
+    // encaja en 560x315 con bandas negras si el flujo es 4:3.
+    if (hdv)
+    {
+        snprintf(filtro, sizeof(filtro),
+                 "scale=%d:%d:flags=fast_bilinear,setsar=1",
+                 VistaPrevia::kAncho, VistaPrevia::kAlto);
+    }
+    else
+    {
+        snprintf(filtro, sizeof(filtro),
+                 "scale=iw*sar:ih:flags=fast_bilinear,"
+                 "scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+                 "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
+                 VistaPrevia::kAncho, VistaPrevia::kAlto, VistaPrevia::kAncho, VistaPrevia::kAlto);
+    }
     args.push_back(filtro);
     args.push_back("-pix_fmt");
-#ifdef __APPLE__
-    args.push_back("bgra");
-#else
-    args.push_back("rgba");
-#endif
+    args.push_back("rgb24");
     args.push_back("-f");
     args.push_back("rawvideo");
     args.push_back("pipe:1");
@@ -197,10 +225,14 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     x.fdSalida = pipeOut[0];
     x.pid = pid;
     x.cb = onFrame;
-    x.head = 0;
-    x.count = 0;
-    x.cerrada = false;
+    {
+        std::lock_guard<std::mutex> lk(x.mtx);
+        x.head = 0;
+        x.count = 0;
+        x.cerrada = false;
+    }
     x.descartados.store(0);
+    x.fallo.store(false);
     x.activa.store(true);
 
     x.hiloLectura = std::thread([this]()
@@ -226,6 +258,8 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
             }
             else
             {
+                // EOF/error en stdout de ffmpeg: el decodificador terminó.
+                y.fallo.store(true);
                 break;
             }
         }
@@ -256,7 +290,13 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
                 ssize_t w = write(y.fdEntrada, tmp.data() + hecho, n - hecho);
                 if (w > 0) hecho += (size_t)w;
                 else if (w < 0 && errno == EINTR) continue;
-                else return;  // ffmpeg cerró la tubería: la vista previa se queda sin datos
+                else
+                {
+                    // ffmpeg cerró la tubería: la vista previa se queda sin datos
+                    // y el motor podrá reiniciarla sin afectar a la captura.
+                    y.fallo.store(true);
+                    return;
+                }
             }
         }
     });
@@ -280,13 +320,18 @@ void VistaPrevia::detener()
         bool recogido = false;
         for (int i = 0; i < 20 && !recogido; i++)
         {
-            if (waitpid(pid, &estado, WNOHANG) == pid) { recogido = true; break; }
+            const pid_t r = waitpid(pid, &estado, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) { recogido = true; break; }
             usleep(10000);   // 10 ms × 20 = 200 ms como máximo
         }
         if (!recogido)
         {
             kill(pid, SIGKILL);
-            waitpid(pid, &estado, 0);
+            while (true)
+            {
+                const pid_t r = waitpid(pid, &estado, 0);
+                if (r == pid || (r < 0 && errno != EINTR)) break;
+            }
         }
         x.pid = -1;
     }
@@ -307,26 +352,40 @@ void VistaPrevia::detener()
 
 bool VistaPrevia::activa() const
 {
-    return impl_ && impl_->activa.load();
+    return impl_ && impl_->activa.load() && !impl_->fallo.load();
 }
 
-void VistaPrevia::empujar(const unsigned char *datos, size_t n)
+bool VistaPrevia::empujar(const unsigned char *datos, size_t n)
 {
+    if (!impl_) return false;
     Impl &x = *impl_;
-    if (!datos || n == 0) return;
-    std::unique_lock<std::mutex> lk(x.mtx, std::try_to_lock);
-    if (!lk.owns_lock() || x.cerrada || n > x.buf.size() - x.count)
+    if (!datos || n == 0) return false;
     {
-        x.descartados.fetch_add(1);
-        return;
+        std::lock_guard<std::mutex> lk(x.mtx);
+        if (x.cerrada || n > x.buf.size() - x.count) return false;
+        size_t cola = x.buf.size() - ((x.head + x.count) % x.buf.size());
+        size_t primera = std::min(n, cola);
+        memcpy(x.buf.data() + ((x.head + x.count) % x.buf.size()), datos, primera);
+        if (n > primera)
+            memcpy(x.buf.data(), datos + primera, n - primera);
+        x.count += n;
     }
-    size_t cola = x.buf.size() - ((x.head + x.count) % x.buf.size());
-    size_t primera = std::min(n, cola);
-    memcpy(x.buf.data() + ((x.head + x.count) % x.buf.size()), datos, primera);
-    if (n > primera)
-        memcpy(x.buf.data(), datos + primera, n - primera);
-    x.count += n;
     x.cv.notify_one();
+    return true;
+}
+
+size_t VistaPrevia::espacioLibre() const
+{
+    if (!impl_) return 0;
+    const Impl &x = *impl_;
+    std::lock_guard<std::mutex> lk(x.mtx);
+    if (x.cerrada) return 0;
+    return x.buf.size() - x.count;
+}
+
+void VistaPrevia::registrarDescarte()
+{
+    if (impl_) impl_->descartados.fetch_add(1);
 }
 
 unsigned long long VistaPrevia::descartados() const

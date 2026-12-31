@@ -18,6 +18,43 @@ static void check(bool cond, const std::string &msg)
 
 static int bcd(int v) { return ((v / 10) << 4) | (v % 10); }
 
+// Escritura de bits MSB-first compatible con GETBITS de dvgrab (SonyA1).
+static void ponerBits(std::vector<unsigned char> &p, int offset, int bits, unsigned value)
+{
+    for (int k = 0; k < bits; k++)
+    {
+        if (((value >> (bits - 1 - k)) & 1u) == 0) continue;
+        const int pos = offset + k;
+        p[(size_t)(pos / 8)] |= (unsigned char)(0x80u >> (pos % 8));
+    }
+}
+
+// Payload AUX real (121 bytes, con cabecera PES 00 00 01 BF 00 73) extraído de
+// un maestro real de Sony HVR-Z1J (06:22:41 / TC 00:06:25:18 / sceneStart F).
+static const unsigned char kAuxRealSonyHvrZ1j[121] = {
+    0x00, 0x00, 0x01, 0xbf, 0x00, 0x73, 0x44, 0x39, 0x58, 0xc4, 0x01, 0x03, 0x03, 0x58, 0x5b, 0x01,
+    0xd4, 0x9e, 0x12, 0x02, 0x00, 0x44, 0x16, 0xa0, 0x05, 0x38, 0x04, 0x34, 0x24, 0xf4, 0x00, 0xc0,
+    0x01, 0x46, 0x04, 0x7b, 0x07, 0x98, 0xa5, 0x86, 0xc0, 0xff, 0xc1, 0xe1, 0x06, 0xff, 0xc1, 0xa2,
+    0xc6, 0x30, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x0f, 0x70, 0xdc, 0x01, 0x1f, 0xff, 0x71, 0xff, 0x7f,
+    0xff, 0xff, 0x7f, 0xff, 0xff, 0x1e, 0x80, 0x4b, 0x0f, 0x70, 0xdc, 0x01, 0x1f, 0xff, 0x71, 0xff,
+    0x7f, 0xff, 0xff, 0x7f, 0xff, 0xff, 0x1e, 0x80, 0x49, 0x0f, 0x70, 0xdc, 0x01, 0x1f, 0xff, 0x71,
+    0xff, 0x7f, 0xff, 0xff, 0x7f, 0xff, 0xff, 0x1e, 0x80
+};
+
+// Payload AUX real 0,2 s después: 2006-01-01 06:23:58 / TC 00:06:27:24 /
+// sceneStart T (cambio de grabación con el timecode aún continuo).
+static const unsigned char kAuxRealSonyHvrZ1jEscena[121] = {
+    0x00, 0x00, 0x01, 0xbf, 0x00, 0x73, 0x44, 0x39, 0xec, 0xc6, 0x01, 0x03, 0x01, 0x83, 0x5b, 0x06,
+    0x0a, 0xa5, 0x15, 0x02, 0x00, 0x44, 0x16, 0xa0, 0x05, 0x38, 0x04, 0x34, 0x24, 0xf4, 0x00, 0xc0,
+    0x01, 0x46, 0x04, 0x7b, 0x07, 0xa4, 0xa7, 0x86, 0xc0, 0xff, 0xc1, 0xe1, 0x06, 0xff, 0xd8, 0xa3,
+    0xc6, 0x10, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0x01, 0x00, 0x00, 0x00, 0x00, 0x4a, 0x0f, 0x70, 0xd8, 0x01, 0x1f, 0xff, 0x71, 0xff, 0x7f,
+    0xff, 0xff, 0x7f, 0xff, 0xff, 0x06, 0x81, 0x4b, 0x0f, 0x70, 0xd8, 0x01, 0x1f, 0xff, 0x71, 0xff,
+    0x7f, 0xff, 0xff, 0x7f, 0xff, 0xff, 0x06, 0x81, 0x49, 0x0f, 0x70, 0xd8, 0x01, 0x1f, 0xff, 0x71,
+    0xff, 0x7f, 0xff, 0xff, 0x7f, 0xff, 0xff, 0x06, 0x81
+};
+
 static void ponerMetaDv(std::vector<unsigned char> &f, int y, int mo, int d, int h, int mi, int s,
                          int tch, int tcm, int tcs, int tcf)
 {
@@ -134,28 +171,30 @@ struct GenTs
         }
         agregar(p, 0x101, true, &ccVideo);
     }
+    // Payload AUX con el formato real de dvgrab 3.5 (SonyA1): cabecera PES
+    // 00 00 01 BF 00 73 + campos BCD a posiciones fijas de bits.
     void aux(int y, int mo, int d, int h, int mi, int s, int tch, int tcm, int tcs, int tcf, bool marcarInicio = false)
     {
-        std::vector<unsigned char> p;
-        p.push_back(0x00); p.push_back(0x00); p.push_back(0x01); p.push_back(0xBF);
-        p.push_back(0x00); p.push_back(0x40);
-        std::vector<unsigned char> body(40, 0);
-        body[0] = 0x63;
-        body[1] = 0x07;
-        body[2] = (unsigned char)bcd(tcf);
-        body[3] = (unsigned char)bcd(tcs);
-        body[4] = (unsigned char)bcd(tcm);
-        body[5] = (unsigned char)(0xC0 | (tch & 0x03));
-        body[7] = (unsigned char)bcd(d);
-        body[8] = (unsigned char)bcd(mo);
-        body[9] = (unsigned char)bcd(y % 100);
-        body[10] = 0xFF;
-        body[14] = marcarInicio ? 0x00 : 0x20;   // bit 0x20: 0 = inicio de escena (AUX Sony)
-        body[11] = (unsigned char)bcd(s);
-        body[12] = (unsigned char)bcd(mi);
-        body[13] = (unsigned char)bcd(h);
-        p.insert(p.end(), body.begin(), body.end());
-        agregar(p, 0x103, true, &ccAux);
+        std::vector<unsigned char> payload(121, 0);
+        payload[0] = 0x00; payload[1] = 0x00; payload[2] = 0x01; payload[3] = 0xbf;
+        payload[4] = 0x00; payload[5] = 0x73;
+        ponerBits(payload, 298, 6, (unsigned)bcd(tcf));
+        ponerBits(payload, 305, 7, (unsigned)bcd(tcs));
+        ponerBits(payload, 313, 7, (unsigned)bcd(tcm));
+        ponerBits(payload, 322, 6, (unsigned)bcd(tch));
+        ponerBits(payload, 338, 6, (unsigned)bcd(d));
+        ponerBits(payload, 347, 5, (unsigned)bcd(mo));
+        ponerBits(payload, 352, 8, (unsigned)bcd(y % 100));
+        ponerBits(payload, 369, 7, (unsigned)bcd(s));
+        ponerBits(payload, 377, 7, (unsigned)bcd(mi));
+        ponerBits(payload, 386, 6, (unsigned)bcd(h));
+        ponerBits(payload, 394, 1, marcarInicio ? 0u : 1u);   // 0 = inicio de escena
+        agregar(payload, 0x103, true, &ccAux);
+    }
+
+    void auxRaw(const std::vector<unsigned char> &payload)
+    {
+        agregar(payload, 0x103, true, &ccAux);
     }
 };
 
@@ -198,9 +237,9 @@ static void probarDv(const std::string &base)
     check(res.escenas.size() == 3, "3 escenas: " + std::to_string(res.escenas.size()));
     if (res.escenas.size() == 3)
     {
-        check(res.escenas[0].archivo == "2005-07-14_18-32-05.dv", "escena 1 nombre: " + res.escenas[0].archivo);
-        check(res.escenas[1].archivo == "2005-07-14_18-45-10.dv", "escena 2 nombre: " + res.escenas[1].archivo);
-        check(res.escenas[2].archivo == "2005-07-14_18-45-12.dv", "escena 3 nombre: " + res.escenas[2].archivo);
+        check(res.escenas[0].archivo == "PruebaDV_escena-001_2005-07-14_18-32-05.dv", "escena 1 nombre: " + res.escenas[0].archivo);
+        check(res.escenas[1].archivo == "PruebaDV_escena-002_2005-07-14_18-45-10.dv", "escena 2 nombre: " + res.escenas[1].archivo);
+        check(res.escenas[2].archivo == "PruebaDV_escena-003_2005-07-14_18-45-12.dv", "escena 3 nombre: " + res.escenas[2].archivo);
         check(res.escenas[0].bytes == 75ULL * 120000ULL, "escena 1 tamaño");
         check(res.escenas[1].bytes == 75ULL * 120000ULL, "escena 2 tamaño");
         check(res.escenas[2].bytes == 75ULL * 120000ULL, "escena 3 tamaño");
@@ -249,7 +288,7 @@ static void probarDvPal(const std::string &base)
     check(res.maestro.frame_size_dv == 144000, "tamaño de fotograma 144000: " + std::to_string(res.maestro.frame_size_dv));
     check(res.escenas.size() == 1, "1 escena: " + std::to_string(res.escenas.size()));
     if (!res.escenas.empty())
-        check(res.escenas[0].archivo == "2010-10-29_14-09-26.dv", "nombre escena PAL: " + res.escenas[0].archivo);
+        check(res.escenas[0].archivo == "PruebaPAL_escena-001_2010-10-29_14-09-26.dv", "nombre escena PAL: " + res.escenas[0].archivo);
 }
 
 static void probarHdvMarcaEscena(const std::string &base)
@@ -328,8 +367,8 @@ static void probarHdv(const std::string &base)
     check(res.escenas.size() == 2, "2 escenas HDV: " + std::to_string(res.escenas.size()));
     if (res.escenas.size() == 2)
     {
-        check(res.escenas[0].archivo == "2010-10-29_14-09-26.m2t", "escena HDV 1 nombre: " + res.escenas[0].archivo);
-        check(res.escenas[1].archivo == "2010-10-29_14-20-00.m2t", "escena HDV 2 nombre: " + res.escenas[1].archivo);
+        check(res.escenas[0].archivo == "PruebaHDV_escena-001_2010-10-29_14-09-26.m2t", "escena HDV 1 nombre: " + res.escenas[0].archivo);
+        check(res.escenas[1].archivo == "PruebaHDV_escena-002_2010-10-29_14-20-00.m2t", "escena HDV 2 nombre: " + res.escenas[1].archivo);
         check(res.escenas[1].prefijo_bytes == 376, "escena HDV 2 tiene prefijo PAT+PMT (376): " + std::to_string(res.escenas[1].prefijo_bytes));
         std::vector<unsigned char> master = leerTodo(maestro);
         std::vector<unsigned char> sc1 = leerTodo(res.escenas[0].ruta);
@@ -356,7 +395,200 @@ static void probarHdv(const std::string &base)
     check(leido && capLeida.etiqueta == "PruebaHDV", "captura.txt: etiqueta");
     check(leido && mdLeida.sha256 == res.maestro.sha256, "captura.txt: sha256 del maestro");
     check(leido && mdLeida.formato == tp::FORMATO_HDV, "captura.txt: formato HDV");
+
+    // SHA256SUMS.txt con maestro y escenas
+    {
+        std::string sumas;
+        const bool haySumas = tp::leerArchivoTexto(res.ruta_sha256sums, &sumas);
+        check(haySumas, "SHA256SUMS.txt existe");
+        check(haySumas && sumas.find(res.maestro.sha256 + "  maestro/MAESTRO_hdv.m2t") != std::string::npos,
+              "SHA256SUMS.txt contiene la línea del maestro");
+        check(haySumas && sumas.find(res.escenas[0].sha256 + "  escenas/" + res.escenas[0].archivo) != std::string::npos,
+              "SHA256SUMS.txt contiene la línea de la escena 1");
+        check(haySumas && sumas.find(res.escenas[1].sha256 + "  escenas/" + res.escenas[1].archivo) != std::string::npos,
+              "SHA256SUMS.txt contiene la línea de la escena 2");
+    }
+    {
+        std::string manif;
+        tp::leerArchivoTexto(res.ruta_manifiesto, &manif);
+        check(manif.find("\"tolerancia_fecha_s\": 2.000") != std::string::npos &&
+              manif.find("2,000") == std::string::npos,
+              "JSON usa punto decimal aunque el locale sea español");
+    }
     printf("Manifiesto: %s\nInforme: %s\n", res.ruta_manifiesto.c_str(), res.ruta_informe_txt.c_str());
+}
+
+static void probarHdvRealSonyA1(const std::string &base)
+{
+    printf("\n=== PRUEBA HDV: AUX real Sony HVR-Z1J (formato dvgrab SonyA1) ===\n");
+    const std::vector<unsigned char> aux0(kAuxRealSonyHvrZ1j, kAuxRealSonyHvrZ1j + sizeof(kAuxRealSonyHvrZ1j));
+    const std::vector<unsigned char> aux22(kAuxRealSonyHvrZ1jEscena, kAuxRealSonyHvrZ1jEscena + sizeof(kAuxRealSonyHvrZ1jEscena));
+    std::vector<unsigned char> auxDespues = aux22;
+    auxDespues[49] |= 0x20;   // bit 394 = 1 -> sceneStart = false (pulso ya terminado)
+
+    // 1) Parser directo sobre un TS sintético con el payload real
+    {
+        GenTs g;
+        g.pat(); g.pmt(); g.auxRaw(aux0); g.videoGop();
+        tapecap::HdvTsParser parser;
+        for (size_t i = 0; i + 188 <= g.datos.size(); i += 188)
+            parser.Feed(g.datos.data() + i);
+        tapecap::TapeMeta m;
+        const bool ok = parser.Latest(&m);
+        check(ok && m.haveDate && m.year == 2006 && m.month == 1 && m.day == 1 &&
+              m.hour == 6 && m.minute == 22 && m.second == 41,
+              "AUX real: fecha 2006-01-01 06:22:41");
+        check(ok && m.haveTc && m.tcH == 0 && m.tcM == 6 && m.tcS == 25 && m.tcF == 18,
+              "AUX real: timecode 00:06:25:18");
+        check(ok && !m.sceneStart, "AUX real: sceneStart=false");
+        check(parser.Stats().auxSonyA1 == 1 && parser.Stats().auxLegacy == 0,
+              "AUX real: decodificado con SonyA1 (no con el formato antiguo 0x63)");
+
+        tapecap::HdvTsParser parser2;
+        GenTs g2;
+        g2.pat(); g2.pmt(); g2.auxRaw(aux22); g2.videoGop();
+        for (size_t i = 0; i + 188 <= g2.datos.size(); i += 188)
+            parser2.Feed(g2.datos.data() + i);
+        tapecap::TapeMeta m2;
+        const bool ok2 = parser2.Latest(&m2);
+        check(ok2 && m2.haveDate && m2.year == 2006 && m2.month == 1 && m2.day == 1 &&
+              m2.hour == 6 && m2.minute == 23 && m2.second == 58,
+              "AUX real 2: fecha 2006-01-01 06:23:58");
+        check(ok2 && m2.haveTc && m2.tcH == 0 && m2.tcM == 6 && m2.tcS == 27 && m2.tcF == 24,
+              "AUX real 2: timecode 00:06:27:24");
+        check(ok2 && m2.sceneStart, "AUX real 2: sceneStart=true");
+    }
+
+    // 2) División: cambio de grabación con el timecode todavía continuo.
+    //    GOP0 y GOP1 con metadata A; GOP2 trae el AUX real con fecha nueva y
+    //    sceneStart T; GOP3 repite la fecha con sceneStart F.
+    const std::string carpeta = base + "/hdv_real";
+    tp::crearDirectorios(carpeta + "/maestro", nullptr);
+    const std::string maestro = carpeta + "/maestro/MAESTRO_real.m2t";
+    GenTs g;
+    g.pat(); g.pmt(); g.auxRaw(aux0); g.videoGop();       // GOP0
+    g.pat(); g.pmt(); g.auxRaw(aux0); g.videoGop();       // GOP1
+    g.pat(); g.pmt(); g.auxRaw(aux22); g.videoGop();      // GOP2 (AUX nuevo antes del vídeo)
+    g.pat(); g.pmt(); g.auxRaw(auxDespues); g.videoGop(); // GOP3
+    escribirTodo(maestro, g.datos);
+
+    tp::DatosCaptura cap;
+    cap.etiqueta = "RealSony";
+    tp::OpcionesDivision op;
+    tp::ResultadoDivision res;
+    const bool ok = tp::procesar_maestro(maestro, tp::FORMATO_HDV, carpeta, op, cap, &res);
+    check(ok, "procesar_maestro HDV real SonyA1" + (ok ? std::string() : (": " + res.error)));
+    if (!ok) return;
+    check(res.maestro.fecha_inicio == "2006-01-01 06:22:41", "maestro fecha inicio real: " + res.maestro.fecha_inicio);
+    check(res.maestro.timecode_inicio == "00:06:25:18", "maestro timecode inicio real: " + res.maestro.timecode_inicio);
+    check(res.escenas.size() == 2, "2 escenas por cambio de fecha con TC continuo: " + std::to_string(res.escenas.size()));
+    if (res.escenas.size() == 2)
+    {
+        check(res.escenas[0].archivo == "RealSony_escena-001_2006-01-01_06-22-41.m2t",
+              "nombre escena 1 real: " + res.escenas[0].archivo);
+        check(res.escenas[1].archivo == "RealSony_escena-002_2006-01-01_06-23-58.m2t",
+              "nombre escena 2 real: " + res.escenas[1].archivo);
+        // El TS sintético comprime 22 paquetes AUX en 2 GOPs, así que además del
+        // cambio de fecha el timecode salta 66 fotogramas respecto a los cuadros
+        // de vídeo sintéticos: se detectan ambas causas.
+        check(res.escenas[1].causa_corte == "cambio_fecha_hora_y_salto_timecode",
+              "causa del corte por fecha y salto de TC: " + res.escenas[1].causa_corte);
+        check(res.escenas[1].timecode_inicio == "00:06:27:24",
+              "timecode inicio escena 2: " + res.escenas[1].timecode_inicio);
+        // El AUX nuevo está dentro del 3er GOP: se corta en el inicio de GOP anterior
+        // (GOP1, paquete 7 -> offset 1316), siempre frontera de GOP.
+        check(res.escenas[1].offset_maestro == 7ULL * 188ULL,
+              "corte en inicio de GOP anterior al AUX: " + std::to_string(res.escenas[1].offset_maestro));
+        check(res.escenas[1].offset_maestro % 188 == 0, "corte alineado a TS de 188 bytes");
+    }
+}
+
+static void probarHdvFechaSinSaltoTc(const std::string &base)
+{
+    printf("\n=== PRUEBA HDV: cambio solo de fecha con timecode continuo ===\n");
+    const std::string carpeta = base + "/hdv_fecha";
+    tp::crearDirectorios(carpeta + "/maestro", nullptr);
+    const std::string maestro = carpeta + "/maestro/MAESTRO_fecha.m2t";
+    GenTs g;
+    g.pat(); g.pmt(); g.aux(2006, 1, 1, 6, 22, 41, 0, 6, 25, 18); g.videoGop();
+    g.pat(); g.pmt(); g.aux(2006, 1, 1, 6, 22, 41, 0, 6, 25, 20); g.videoGop();
+    g.pat(); g.pmt(); g.aux(2006, 1, 1, 6, 23, 58, 0, 6, 25, 21); g.videoGop();
+    escribirTodo(maestro, g.datos);
+    tp::DatosCaptura cap; cap.etiqueta = "FechaSinSalto";
+    tp::OpcionesDivision op; tp::ResultadoDivision res;
+    const bool ok = tp::procesar_maestro(maestro, tp::FORMATO_HDV, carpeta, op, cap, &res);
+    check(ok, "procesar_maestro HDV cambio de fecha sin salto de TC");
+    if (!ok) return;
+    check(res.escenas.size() == 2, "2 escenas: " + std::to_string(res.escenas.size()));
+    if (res.escenas.size() == 2)
+        check(res.escenas[1].causa_corte == "cambio_fecha_hora",
+              "causa solo cambio_fecha_hora: " + res.escenas[1].causa_corte);
+}
+
+static void probarHdvInicioMitadGop(const std::string &base)
+{
+    printf("\n=== PRUEBA HDV: inicio a mitad de GOP (AUX antes del primer sequence_header) ===\n");
+    const std::string carpeta = base + "/hdv_mitad";
+    tp::crearDirectorios(carpeta + "/maestro", nullptr);
+    const std::string maestro = carpeta + "/maestro/MAESTRO_mitad.m2t";
+    GenTs g;
+    g.pat(); g.pmt();
+    // Dos AUX antes de cualquier sequence_header (mitad de GOP):
+    // 00:08:41:27 -> 00:08:42:00 (+3 fotogramas).
+    g.aux(2006, 1, 1, 6, 38, 25, 0, 8, 41, 27);
+    g.aux(2006, 1, 1, 6, 38, 25, 0, 8, 42, 0);
+    g.videoGop();
+    g.aux(2006, 1, 1, 6, 38, 25, 0, 8, 42, 3);
+    g.videoGop();
+    escribirTodo(maestro, g.datos);
+    tp::DatosCaptura cap; cap.etiqueta = "MitadGop";
+    tp::OpcionesDivision op; tp::ResultadoDivision res;
+    const bool ok = tp::procesar_maestro(maestro, tp::FORMATO_HDV, carpeta, op, cap, &res);
+    check(ok, "procesar_maestro HDV inicio a mitad de GOP");
+    if (!ok) return;
+    check(res.escenas.size() == 1, "1 escena (sin falso corte al inicio): " + std::to_string(res.escenas.size()));
+    if (!res.escenas.empty())
+        check(res.escenas[0].archivo == "MitadGop_escena-001_2006-01-01_06-38-25.m2t",
+              "nombre escena de inicio a mitad de GOP: " + res.escenas[0].archivo);
+}
+
+static void probarNombresAlternativos(const std::string &base)
+{
+    printf("\n=== PRUEBA DE NOMBRES: sin fecha con TC y sin metadatos ===\n");
+    const std::string carpeta = base + "/sin_fecha";
+    tp::crearDirectorios(carpeta + "/maestro", nullptr);
+
+    // Fotograma DV con solo timecode (sin VAUX de fecha/hora)
+    {
+        const std::string maestro = carpeta + "/maestro/MAESTRO_tc.dv";
+        std::vector<unsigned char> f(120000, 0);
+        f[0] = 0x1f; f[1] = 0x07; f[2] = 0x00; f[3] = 0x00;
+        size_t p = 1 * 80 + 6;
+        f[p] = 0x13; f[p + 1] = 0x00; f[p + 2] = (unsigned char)bcd(5); f[p + 3] = 0; f[p + 4] = 0;
+        escribirTodo(maestro, f);
+        tp::DatosCaptura cap; cap.etiqueta = "SinFechaTC";
+        tp::OpcionesDivision op; tp::ResultadoDivision res;
+        const bool ok = tp::procesar_maestro(maestro, tp::FORMATO_DV, carpeta, op, cap, &res);
+        check(ok, "procesar_maestro DV solo TC");
+        if (ok && !res.escenas.empty())
+            check(res.escenas[0].archivo == "SinFechaTC_escena-001_sin-fecha_TC-00-00-05-00.dv",
+                  "respaldo de nombre sin fecha con TC: " + res.escenas[0].archivo);
+    }
+
+    // Fotograma DV sin ningún metadato
+    {
+        const std::string maestro = carpeta + "/maestro/MAESTRO_nada.dv";
+        std::vector<unsigned char> f(120000, 0);
+        f[0] = 0x1f; f[1] = 0x07; f[2] = 0x00; f[3] = 0x00;
+        escribirTodo(maestro, f);
+        tp::DatosCaptura cap; cap.etiqueta = "SinNada";
+        tp::OpcionesDivision op; tp::ResultadoDivision res;
+        const bool ok = tp::procesar_maestro(maestro, tp::FORMATO_DV, carpeta, op, cap, &res);
+        check(ok, "procesar_maestro DV sin metadatos");
+        if (ok && !res.escenas.empty())
+            check(res.escenas[0].archivo == "SinNada_escena-001_sin-fecha.dv",
+                  "respaldo de nombre sin fecha ni TC: " + res.escenas[0].archivo);
+    }
 }
 
 int main(int argc, char **argv)
@@ -367,6 +599,10 @@ int main(int argc, char **argv)
     probarDvPal(base);
     probarHdv(base);
     probarHdvMarcaEscena(base);
+    probarHdvRealSonyA1(base);
+    probarHdvFechaSinSaltoTc(base);
+    probarHdvInicioMitadGop(base);
+    probarNombresAlternativos(base);
     check(tp::sanitizarEtiqueta("Cinta ñandú 2005 / A") == "Cinta-nandu-2005-A", "sanitizarEtiqueta con acentos y barra");
     check(tp::formatoPorExtension("x.dv") == tp::FORMATO_DV && tp::formatoPorExtension("x.M2T") == tp::FORMATO_HDV, "formatoPorExtension");
 

@@ -28,6 +28,15 @@ def bcd(v):
     return ((v // 10) << 4) | (v % 10)
 
 
+def poner_bits(p, offset, bits, value):
+    """Escribe bits MSB-first igual que GETBITS de dvgrab (SonyA1)."""
+    for k in range(bits):
+        if ((value >> (bits - 1 - k)) & 1) == 0:
+            continue
+        pos = offset + k
+        p[pos // 8] |= 0x80 >> (pos % 8)
+
+
 def fecha_mas_segundos(fecha, hora, extra):
     import datetime
     y, mo, d = fecha
@@ -112,16 +121,20 @@ class GenTs:
         y, mo, d = fecha
         h, mi, s = hora
         th, tm, ts, tf = tc
-        body = bytearray(40)
-        body[0] = 0x63; body[1] = 0x07
-        body[2] = bcd(tf); body[3] = bcd(ts); body[4] = bcd(tm)
-        body[5] = 0xC0 | (th & 0x03)
-        body[7] = bcd(d); body[8] = bcd(mo); body[9] = bcd(y % 100)
-        body[10] = 0xFF
-        body[14] = 0x20  # bit de "no es inicio de escena" en el AUX de Sony
-        body[11] = bcd(s); body[12] = bcd(mi); body[13] = bcd(h)
-        p = bytes([0x00, 0x00, 0x01, 0xBF, 0x00, 0x40]) + bytes(body)
-        self.agregar(p, 0x103)
+        payload = bytearray(121)
+        payload[0:6] = bytes([0x00, 0x00, 0x01, 0xBF, 0x00, 0x73])
+        poner_bits(payload, 298, 6, bcd(tf))
+        poner_bits(payload, 305, 7, bcd(ts))
+        poner_bits(payload, 313, 7, bcd(tm))
+        poner_bits(payload, 322, 6, bcd(th))
+        poner_bits(payload, 338, 6, bcd(d))
+        poner_bits(payload, 347, 5, bcd(mo))
+        poner_bits(payload, 352, 8, bcd(y % 100))
+        poner_bits(payload, 369, 7, bcd(s))
+        poner_bits(payload, 377, 7, bcd(mi))
+        poner_bits(payload, 386, 6, bcd(h))
+        poner_bits(payload, 394, 1, 1)  # bit 1 = no es inicio de escena
+        self.agregar(bytes(payload), 0x103)
 
 
 def generar_hdv():

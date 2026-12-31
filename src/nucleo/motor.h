@@ -16,6 +16,8 @@
 
 namespace tp {
 
+class VistaPrevia;
+
 struct InfoDispositivo
 {
     uint64_t guid = 0;
@@ -62,6 +64,7 @@ struct EstadoMotor
     std::string ruta_informe_txt;
     std::string ruta_informe_json;
     std::string ruta_manifiesto;
+    std::string ruta_sha256sums;
 
     std::string timecode;
     std::string fecha_hora;
@@ -127,6 +130,13 @@ public:
     void pausar();
     void reanudar();
 
+    // Monitor en vivo (vista previa sin capturar): lanza un dvgrab pasivo
+    // (-noavc) que envía el flujo a ffmpeg sin escribir ningún archivo.
+    bool iniciar_monitor_en_vivo(uint64_t guid, Formato formato,
+                                  const std::string &ruta_ffmpeg, std::string *error);
+    void detener_monitor_en_vivo();
+    bool monitor_activo() const { return monitor_activo_.load(); }
+
     EstadoMotor estado() const;
     bool ocupado() const { return ocupado_.load(); }
 
@@ -147,6 +157,16 @@ private:
 
     std::mutex cb_mtx_;
     std::function<void(const unsigned char *, size_t)> cb_vista_;
+
+    // Estado del monitor en vivo (dvgrab pasivo -> ffmpeg, sin archivos).
+    std::mutex monitor_mtx_;
+    std::thread monitor_hilo_;
+    std::atomic<bool> monitor_parar_{false};
+    std::atomic<bool> monitor_activo_{false};
+    int monitor_pid_ = -1;
+    int monitor_fd_ = -1;
+    int monitor_stdin_fd_ = -1;
+    VistaPrevia *monitor_vista_ = nullptr;
 
     void log(const std::string &linea);
     void actualizar(const std::function<void(EstadoMotor &)> &fn);

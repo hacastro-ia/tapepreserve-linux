@@ -194,9 +194,15 @@ static int cmdCapturar(int argc, char **argv)
             printf("  Carpeta:     %s\n", e.carpeta_cinta.c_str());
             printf("  Duración:    %s\n", tp::duracionHMS(e.duracion_s).c_str());
             printf("  Tamaño:      %s (%llu bytes)\n", tp::humanSize(e.bytes).c_str(), (unsigned long long)e.bytes);
+            printf("  Timecode:    %s\n", e.timecode.empty() ? "--:--:--:--" : e.timecode.c_str());
+            printf("  Grabación:   %s\n", e.fecha_hora.empty() ? "—" : e.fecha_hora.c_str());
+            printf("  Libre:       %s\n", e.libre_ok ? tp::humanSize(e.libre_bytes).c_str() : "—");
+            printf("  Perdidos:    dvgrab=%llu  CC=%llu\n",
+                   (unsigned long long)e.dropped, (unsigned long long)e.cc_errors);
             printf("  Escenas:     %d\n", (int)e.escenas.size());
             printf("  Informe TXT: %s\n", e.ruta_informe_txt.c_str());
             printf("  Manifiesto: %s\n", e.ruta_manifiesto.c_str());
+            printf("  SHA256SUMS:  %s\n", e.ruta_sha256sums.c_str());
             if (e.con_error) printf("  ERROR:       %s\n", e.mensaje.c_str());
             else             printf("  Resumen:     %s\n", e.resumen.c_str());
             return e.con_error ? 1 : 0;

@@ -371,6 +371,186 @@ static std::string capturarSalida(const std::string &exe, const std::vector<std:
 // ---------------------------------------------------------------------------
 static std::vector<std::string> listarFragmentos(const std::string &carpeta, const std::string &nombreBase);
 
+static int tsPayloadStartLocal(const unsigned char *p)
+{
+    const int afc = (p[3] >> 4) & 0x03;
+    if (afc == 1) return 4;
+    if (afc == 3)
+    {
+        const int l = p[4];
+        if (5 + l > 188) return -1;
+        return 5 + l;
+    }
+    return -1;
+}
+
+// Devuelve true si el paquete TS dado es el inicio de un PES de vídeo que
+// contiene un sequence_header (00 00 01 B3) o un GOP header (00 00 01 B8).
+// Se usa solo para agrupar la vista previa en GOPs completos.
+static bool pesIniciaGop(const unsigned char *p, int videoPid)
+{
+    if (!p || p[0] != 0x47 || videoPid < 0) return false;
+    const int pid = ((p[1] & 0x1f) << 8) | p[2];
+    if (pid != videoPid) return false;
+    if (((p[1] >> 6) & 1) == 0) return false;
+    const int ps = tsPayloadStartLocal(p);
+    if (ps < 0 || ps >= 188) return false;
+    for (int i = ps; i + 3 < 188; i++)
+    {
+        if (p[i] == 0x00 && p[i + 1] == 0x00 && p[i + 2] == 0x01 &&
+            (p[i + 3] == 0xb3 || p[i + 3] == 0xb8))
+            return true;
+    }
+    return false;
+}
+
+// Alimenta la vista previa HDV/TS con un paquete completo. Si la cola no
+// tiene hueco al empezar un GOP, se descarta ese GOP entero (nunca un paquete
+// suelto a mitad de GOP). Se comparte entre la captura y el monitor en vivo.
+static void alimentarVistaHdv(VistaPrevia *vista, const unsigned char *pkt, int videoPid,
+                               bool *saltarGop, size_t *gopBytes, size_t *ultimoGopBytes)
+{
+    if (!vista || !pkt) return;
+    if (pesIniciaGop(pkt, videoPid))
+    {
+        if (*gopBytes > 0) *ultimoGopBytes = *gopBytes;
+        *gopBytes = 0;
+        const size_t reserva = *ultimoGopBytes > 0
+            ? *ultimoGopBytes + *ultimoGopBytes / 2 + 65536
+            : (2u * 1024 * 1024);
+        if (vista->espacioLibre() < reserva)
+        {
+            *saltarGop = true;
+            vista->registrarDescarte();   // se descarta el GOP completo
+        }
+        else
+        {
+            *saltarGop = false;
+        }
+    }
+    if (!*saltarGop)
+    {
+        if (vista->empujar(pkt, 188))
+        {
+            *gopBytes += 188;
+        }
+        else
+        {
+            // No cabía el resto del GOP: se descarta lo que queda de este GOP
+            // y se reanudará en el siguiente inicio de GOP.
+            *saltarGop = true;
+            vista->registrarDescarte();
+        }
+    }
+}
+
+// Bucle de lectura del monitor en vivo: dvgrab pasivo escribe DV/HDV en stdout
+// y se reenvía a ffmpeg (y a los metadatos en vivo de la interfaz) sin escribir
+// ningún archivo.
+static void bucleMonitorEnVivo(int fd, bool useHdv, VistaPrevia *vista,
+                                std::atomic<bool> *parar,
+                                const std::function<void(const tapecap::TapeMeta &, bool,
+                                                          uint64_t, uint64_t, uint64_t, double)> &publicar)
+{
+    std::vector<unsigned char> pendiente;
+    size_t frameSize = 0;
+    bool formatoConocido = !useHdv;
+    uint64_t bytes = 0, frames = 0, pictures = 0;
+    tapecap::HdvTsParser parser;
+    bool saltarGop = false;
+    size_t gopBytes = 0, ultimoGopBytes = 0;
+    tapecap::TapeMeta meta;
+    bool hayMeta = false;
+    double ultimaPublicacion = nowMono();
+    unsigned char buf[65536];
+
+    while (!parar->load())
+    {
+        const ssize_t n = read(fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;   // EOF: dvgrab cerró la salida
+        bytes += (uint64_t)n;
+        pendiente.insert(pendiente.end(), buf, buf + n);
+
+        if (!formatoConocido && pendiente.size() >= 4)
+        {
+            if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00) useHdv = false;
+            else if (pendiente[0] == 0x47) useHdv = true;
+            formatoConocido = true;
+        }
+
+        if (useHdv)
+        {
+            size_t pos = 0;
+            while (pendiente.size() - pos >= 188)
+            {
+                const unsigned char *pkt = pendiente.data() + pos;
+                if (pkt[0] == 0x47)
+                {
+                    parser.Feed(pkt);
+                    alimentarVistaHdv(vista, pkt, parser.VideoPid(),
+                                       &saltarGop, &gopBytes, &ultimoGopBytes);
+                    frames++;
+                }
+                pos += 188;
+            }
+            if (pos > 0) pendiente.erase(pendiente.begin(), pendiente.begin() + pos);
+            const tapecap::HdvStats st = parser.Stats();
+            pictures = st.pictures;
+            tapecap::TapeMeta m;
+            if (parser.Latest(&m)) { meta = m; hayMeta = true; }
+            const double ahora = nowMono();
+            if (ahora - ultimaPublicacion >= 0.2)
+            {
+                ultimaPublicacion = ahora;
+                const double fps = (st.haveSeq && st.frameRate > 0) ? st.frameRate : 0.0;
+                publicar(meta, hayMeta, bytes, frames, pictures, fps);
+            }
+        }
+        else
+        {
+            if (frameSize == 0 && pendiente.size() >= 4)
+            {
+                if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00)
+                {
+                    const size_t cand = (pendiente[3] & 0x80) ? 144000 : 120000;
+                    const size_t alt = (cand == 120000) ? 144000 : 120000;
+                    auto cabeceraValida = [&](size_t off) -> bool
+                    {
+                        return pendiente.size() >= off + 3 &&
+                               pendiente[off] == 0x1f && pendiente[off + 1] == 0x07 && pendiente[off + 2] == 0x00;
+                    };
+                    if (pendiente.size() >= cand + 3)
+                        frameSize = cabeceraValida(cand) ? cand : (cabeceraValida(alt) ? alt : cand);
+                    else if (cabeceraValida(alt))
+                        frameSize = alt;
+                }
+            }
+            if (frameSize > 0)
+            {
+                size_t pos = 0;
+                while (pendiente.size() - pos >= frameSize)
+                {
+                    const unsigned char *fr = pendiente.data() + pos;
+                    if (vista && !vista->empujar(fr, frameSize)) vista->registrarDescarte();
+                    tapecap::TapeMeta m;
+                    if (tapecap::DvParseFrame(fr, frameSize, &m)) { meta = m; hayMeta = true; }
+                    frames++;
+                    pos += frameSize;
+                }
+                if (pos > 0) pendiente.erase(pendiente.begin(), pendiente.begin() + pos);
+            }
+            const double ahora = nowMono();
+            if (ahora - ultimaPublicacion >= 0.2)
+            {
+                ultimaPublicacion = ahora;
+                const double fps = (frameSize == 144000) ? 25.0 : (30000.0 / 1001.0);
+                publicar(meta, hayMeta, bytes, frames, 0, fps);
+            }
+        }
+    }
+}
+
 static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::string &nombreBase,
                                 const std::string &rutaArchivo, bool useHdv, VistaPrevia *vista,
                                 LiveDatos *live, std::mutex *liveMtx, std::atomic<bool> *parar)
@@ -378,6 +558,12 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
     int fd = -1;
     uint64_t offset = 0;
     std::vector<unsigned char> pendiente;
+    // Vista previa HDV: se alimenta de forma continua, pero si la cola no
+    // tiene hueco al empezar un GOP se descarta ese GOP entero (nunca se corta
+    // un GOP por la mitad).
+    bool saltarGopVista = false;
+    size_t gopBytesVista = 0;
+    size_t ultimoGopBytesVista = 0;
     uint64_t frames = 0, pictures = 0;
     tapecap::HdvTsParser parser;
     size_t frameSize = 0;
@@ -443,7 +629,8 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
                 if (pkt[0] == 0x47)
                 {
                     parser.Feed(pkt);
-                    if (vista) vista->empujar(pkt, 188);
+                    alimentarVistaHdv(vista, pkt, parser.VideoPid(),
+                                       &saltarGopVista, &gopBytesVista, &ultimoGopBytesVista);
                     frames++;
                 }
                 pos += 188;
@@ -485,7 +672,8 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
                 while (pendiente.size() - pos >= frameSize)
                 {
                     const unsigned char *fr = pendiente.data() + pos;
-                    if (vista) vista->empujar(fr, frameSize);
+                    if (vista && !vista->empujar(fr, frameSize))
+                        vista->registrarDescarte();
                     tapecap::TapeMeta m;
                     if (tapecap::DvParseFrame(fr, frameSize, &m)) { meta = m; hayMeta = true; }
                     frames++;
@@ -519,10 +707,12 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
 
         if (parar->load())
         {
-            off_t tam = (fd >= 0) ? lseek(fd, 0, SEEK_END) : 0;
-            if (fd < 0 || tam <= (off_t)offset) break;
+            // La última lectura ya se hizo al principio de esta iteración y el
+            // proceso dvgrab ya ha terminado; no se espera más para no colgar
+            // el join del hilo.
+            break;
         }
-        usleep(50000);
+        usleep(20000);
     }
     if (fd >= 0) close(fd);
 }
@@ -610,8 +800,207 @@ Motor::Motor()
 }
 Motor::~Motor()
 {
+    detener_monitor_en_vivo();
     pedir_parar_.store(true);
     if (hilo_.joinable()) hilo_.join();
+}
+
+bool Motor::iniciar_monitor_en_vivo(uint64_t guid, Formato formato,
+                                     const std::string &ruta_ffmpeg, std::string *error)
+{
+    detener_monitor_en_vivo();
+    if (ocupado_.load())
+    {
+        if (error) *error = "Hay una captura o un proceso en curso.";
+        return false;
+    }
+    if (simulacionActiva())
+    {
+        if (error) *error = "Monitor en vivo no disponible en modo simulación.";
+        return false;
+    }
+    const std::string dvgrabPath = buscarEjecutable("dvgrab", "TAPEPRESERVE_DVGRAB");
+    if (dvgrabPath.empty())
+    {
+        if (error) *error = "No se encontró dvgrab.";
+        return false;
+    }
+    std::function<void(const unsigned char *, size_t)> cb;
+    {
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        cb = cb_vista_;
+    }
+    if (!cb)
+    {
+        if (error) *error = "No hay callback de vista previa configurado.";
+        return false;
+    }
+
+    const std::vector<NodoFW> nodos = enumerarTodosLosNodos(-1);
+    const int idx = elegirNodo(nodos, guid);
+    if (idx < 0)
+    {
+        if (error) *error = "No se encontró ninguna cámara/grabadora AV/C por FireWire.";
+        return false;
+    }
+    const NodoFW nodo = nodos[(size_t)idx];
+    const bool useHdv = (formato == FORMATO_HDV);
+
+    VistaPrevia *vista = new VistaPrevia();
+    std::string ferr;
+    if (!vista->iniciar(ruta_ffmpeg, useHdv, cb, &ferr))
+    {
+        delete vista;
+        if (error) *error = ferr;
+        return false;
+    }
+
+    int p[2] = { -1, -1 };
+    int pin[2] = { -1, -1 };
+    if (pipe(p) != 0)
+    {
+        delete vista;
+        if (error) *error = "No se pudo crear la tubería del monitor.";
+        return false;
+    }
+    if (pipe(pin) != 0)
+    {
+        close(p[0]); close(p[1]);
+        delete vista;
+        if (error) *error = "No se pudo crear la tubería de entrada del monitor.";
+        return false;
+    }
+    const int fds[] = { p[0], p[1], pin[0], pin[1] };
+    for (int k = 0; k < 4; k++)
+    {
+        const int fl = fcntl(fds[k], F_GETFD);
+        if (fl >= 0) fcntl(fds[k], F_SETFD, fl | FD_CLOEXEC);
+    }
+
+    // dvgrab en modo interactivo SIN enviar la tecla 'c': establece la conexión
+    // CMP correcta con el nodo real, pausa la cinta al arrancar y escribe los
+    // fotogramas que reciba en stdout (sin crear archivos). -nostop evita que
+    // al cerrar el monitor se detenga la cámara/cinta. Con esto se ve el directo
+    // en modo cámara y la reproducción cuando se pulsa Reproducir en la app.
+    std::vector<std::string> todos;
+    todos.push_back(dvgrabPath);
+    todos.push_back("-interactive");
+    todos.push_back("-nostop");
+    todos.push_back("-card");
+    todos.push_back(std::to_string(nodo.puerto));
+    todos.push_back("-guid");
+    todos.push_back(guidHex(nodo.guid));
+    todos.push_back("-format");
+    todos.push_back(useHdv ? "hdv" : "raw");
+    todos.push_back("-");
+    std::vector<char *> argv;
+    for (size_t i = 0; i < todos.size(); i++) argv.push_back(const_cast<char *>(todos[i].c_str()));
+    argv.push_back(nullptr);
+
+    const pid_t pid = fork();
+    if (pid < 0)
+    {
+        close(p[0]); close(p[1]);
+        close(pin[0]); close(pin[1]);
+        delete vista;
+        if (error) *error = "No se pudo crear el proceso dvgrab del monitor.";
+        return false;
+    }
+    if (pid == 0)
+    {
+        dup2(pin[0], STDIN_FILENO);
+        dup2(p[1], STDOUT_FILENO);
+        const int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) dup2(dn, STDERR_FILENO);
+        close(pin[0]); close(pin[1]);
+        close(p[0]); close(p[1]);
+        if (dn >= 0) close(dn);
+        execv(dvgrabPath.c_str(), argv.data());
+        _exit(127);
+    }
+    close(p[1]);
+    close(pin[0]);
+
+    monitor_pid_ = (int)pid;
+    monitor_fd_ = p[0];
+    monitor_stdin_fd_ = pin[1];
+    monitor_vista_ = vista;
+    monitor_parar_.store(false);
+    monitor_activo_.store(true);
+    log("Monitor en vivo: " + unirArgumentos(todos));
+
+    monitor_hilo_ = std::thread([this, vista, fd = p[0], useHdv]()
+    {
+        auto publicar = [this, vista](const tapecap::TapeMeta &m, bool hayMeta,
+                                       uint64_t bytes, uint64_t frames,
+                                       uint64_t pictures, double fps)
+        {
+            actualizar([&](EstadoMotor &e)
+            {
+                e.bytes = bytes;
+                e.frames = frames;
+                e.pictures = pictures;
+                if (hayMeta)
+                {
+                    e.timecode = metaTimecode(m);
+                    e.fecha_hora = metaFecha(m);
+                }
+                if (fps > 0.0)
+                {
+                    if (pictures > 0) e.duracion_s = (double)pictures / fps;
+                    else               e.duracion_s = (double)frames / fps;
+                    e.fps = fps;
+                }
+                e.preview_activa = true;
+                e.preview_dropped = vista->descartados();
+            });
+        };
+        bucleMonitorEnVivo(fd, useHdv, vista, &monitor_parar_, publicar);
+        monitor_activo_.store(false);
+    });
+    return true;
+}
+
+void Motor::detener_monitor_en_vivo()
+{
+    std::lock_guard<std::mutex> lk(monitor_mtx_);
+    if (monitor_pid_ < 0 && !monitor_hilo_.joinable() && !monitor_vista_ && monitor_stdin_fd_ < 0)
+        return;
+
+    monitor_parar_.store(true);
+    if (monitor_pid_ > 0)
+    {
+        const pid_t pid = (pid_t)monitor_pid_;
+        kill(pid, SIGTERM);
+        int estado = 0;
+        bool recogido = false;
+        for (int i = 0; i < 30 && !recogido; i++)
+        {
+            const pid_t r = waitpid(pid, &estado, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) { recogido = true; break; }
+            usleep(10000);
+        }
+        if (!recogido)
+        {
+            kill(pid, SIGKILL);
+            while (true)
+            {
+                const pid_t r = waitpid(pid, &estado, 0);
+                if (r == pid || (r < 0 && errno != EINTR)) break;
+            }
+        }
+        monitor_pid_ = -1;
+    }
+    if (monitor_hilo_.joinable()) monitor_hilo_.join();
+    if (monitor_fd_ >= 0) { close(monitor_fd_); monitor_fd_ = -1; }
+    if (monitor_stdin_fd_ >= 0) { close(monitor_stdin_fd_); monitor_stdin_fd_ = -1; }
+    if (monitor_vista_)
+    {
+        monitor_vista_->detener();
+        delete monitor_vista_;
+        monitor_vista_ = nullptr;
+    }
+    monitor_activo_.store(false);
 }
 
 void Motor::log(const std::string &linea)
@@ -735,6 +1124,13 @@ bool Motor::consultar_dispositivo(uint64_t guid, InfoDispositivo *out, std::stri
     else
         out->formato_actual = FORMATO_AUTO;
     out->estado_transporte = leerEstadoTransporte(h, (nodeid_t)nodo.nodo);
+    {
+        // Timecode actual de la cinta por AV/C (en reposo; durante la captura
+        // la tira LCD lo toma del flujo capturado).
+        char tc[32] = {0};
+        if (avc1394_vcr_get_timecode2(h, (nodeid_t)nodo.nodo, tc) >= 0 && tc[0])
+            out->timecode = tc;
+    }
     raw1394_destroy_handle(h);
     if (!consultado)
         out->detalle = "La cámara no respondió a la consulta de formato; elige DV o HDV manualmente.";
@@ -804,6 +1200,8 @@ bool Motor::iniciar_captura(const OpcionesMotor &op, std::string *error)
         if (error) *error = "Selecciona primero una carpeta de destino.";
         return false;
     }
+    // El monitor en vivo usa el dispositivo; se detiene antes de capturar.
+    detener_monitor_en_vivo();
     bool esperado = false;
     if (!ocupado_.compare_exchange_strong(esperado, true))
     {
@@ -964,18 +1362,18 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
 
     // Vista previa opcional, alimentada desde el archivo en crecimiento
     VistaPrevia vista;
+    std::function<void(const unsigned char *, size_t)> cbVista;
+    {
+        std::lock_guard<std::mutex> lk(cb_mtx_);
+        cbVista = cb_vista_;
+    }
     bool vistaActiva = false;
     if (op.vista_previa)
     {
-        std::function<void(const unsigned char *, size_t)> cb;
-        {
-            std::lock_guard<std::mutex> lk(cb_mtx_);
-            cb = cb_vista_;
-        }
-        if (cb)
+        if (cbVista)
         {
             std::string ferr;
-            vistaActiva = vista.iniciar(op.ruta_ffmpeg, useHdv, cb, &ferr);
+            vistaActiva = vista.iniciar(op.ruta_ffmpeg, useHdv, cbVista, &ferr);
             if (vistaActiva) log("Vista previa activa (se alimenta del maestro en crecimiento).");
             else              log("Vista previa no disponible: " + ferr);
         }
@@ -1038,6 +1436,7 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     const int fdLectura = outPipe[0];
 
     std::atomic<bool> dvgrabListo{false};
+    std::atomic<bool> capturaIniciada{false};
     std::atomic<uint64_t> dvgrabPerdidos{0};
     std::atomic<uint64_t> dvgrabDanados{0};
     std::mutex salidaMtx;
@@ -1098,6 +1497,8 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
                                  l.texto.find("buffer underrun") != std::string::npos ||
                                  l.texto.find("Warning:") != std::string::npos)
                         {
+                            if (l.texto.find("Capture Started") != std::string::npos)
+                                capturaIniciada.store(true);
                             log("dvgrab: " + l.texto);
                         }
                         else if (l.texto[0] == '"' && l.texto.find(" sec") != std::string::npos)
@@ -1146,19 +1547,26 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
             log("Aviso: no se pudo enviar la tecla 'c' a dvgrab.");
     }
 
-    const double inicioMono = nowMono();
+    // El reloj de duración/velocidad empieza cuando dvgrab confirma
+    // "Capture Started" (o cuando llegan los primeros bytes), no antes:
+    // dvgrab puede tardar 1-2 s en "Waiting for HDV...".
+    double inicioMono = 0.0;
     const std::string inicioIso = fechaIsoLocal();
     double ultimaActualizacion = -1.0;
     bool paradaEnviada = false, sigintEnviada = false, sigtermEnviada = false, sigkillEnviada = false;
     bool pausado = false;
     double paradaMono = 0.0;
     std::string motivoParada;
+    uint64_t ultimoPreviewDescartado = 0;
+    double ultimoLogPreview = -10.0;
+    double ultimoIntentoVista = -10.0;
 
     while (!hijoTerminado)
     {
         if (waitpid(pid, &estadoHijo, WNOHANG) == pid) { hijoTerminado = true; break; }
+        if (inicioMono == 0.0 && capturaIniciada.load()) inicioMono = nowMono();
 
-        if (op.duracion_max_s > 0 && motivoParada.empty() &&
+        if (op.duracion_max_s > 0 && motivoParada.empty() && inicioMono > 0.0 &&
             (nowMono() - inicioMono) >= (double)op.duracion_max_s)
         {
             motivoParada = "duración máxima alcanzada";
@@ -1181,7 +1589,11 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
                 if (write(fdEscritura, &q, 1) == 1)
                     log("Pidiendo a dvgrab que cierre el archivo maestro (tecla 'q')…");
                 else
-                    log("Aviso: no se pudo enviar la tecla 'q' a dvgrab; se enviará SIGINT.");
+                {
+                    log("Aviso: no se pudo enviar la tecla 'q' a dvgrab; se envía SIGINT.");
+                    kill(pid, SIGINT);
+                    sigintEnviada = true;
+                }
             }
             else
             {
@@ -1217,7 +1629,14 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
             }
             if (espera > 12.0)
             {
-                log("ERROR: dvgrab no terminó tras 12 s.");
+                if (!sigkillEnviada)
+                {
+                    kill(pid, SIGKILL);
+                    sigkillEnviada = true;
+                    log("dvgrab no cerró en 12 s; se envía SIGKILL forzado.");
+                }
+                log("ERROR: dvgrab no terminó tras 12 s; se fuerza el cierre.");
+                motivoParada = "tiempo de espera agotado al detener dvgrab";
                 break;
             }
         }
@@ -1282,7 +1701,30 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
                 pedir_parar_.store(true);
             }
 
-            const double transcurrido = ahora - inicioMono;
+            // Si ffmpeg terminó inesperadamente, se reinicia sin tocar la captura.
+            if (vistaActiva && !vista.activa() && (ahora - ultimoIntentoVista) > 2.0)
+            {
+                ultimoIntentoVista = ahora;
+                log("La vista previa se detuvo; reiniciando ffmpeg…");
+                std::string ferr;
+                vistaActiva = vista.iniciar(op.ruta_ffmpeg, useHdv, cbVista, &ferr);
+                ultimoPreviewDescartado = 0;
+                if (vistaActiva) log("Vista previa reiniciada.");
+                else              log("No se pudo reiniciar la vista previa: " + ferr);
+            }
+            {
+                const uint64_t desc = vista.descartados();
+                if (vistaActiva && desc > ultimoPreviewDescartado && (ahora - ultimoLogPreview) >= 2.0)
+                {
+                    log("Vista previa: " + std::to_string(desc - ultimoPreviewDescartado) +
+                        " unidad(es) descartada(s) (la captura continúa).");
+                    ultimoPreviewDescartado = desc;
+                    ultimoLogPreview = ahora;
+                }
+            }
+
+            if (inicioMono == 0.0 && ld.bytes > 0) inicioMono = ahora;
+            const double transcurrido = (inicioMono > 0.0) ? (ahora - inicioMono) : 0.0;
             const uint64_t bytes = ld.bytes;
             actualizar([&](EstadoMotor &e)
             {
@@ -1315,7 +1757,21 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         usleep(30000);
     }
 
+    // Si se salió del bucle sin haber recogido a dvgrab (tiempo agotado),
+    // se mata y se recoge aquí antes de cerrar tuberías y unir los hilos.
+    if (!hijoTerminado)
+    {
+        if (!sigkillEnviada) kill(pid, SIGKILL);
+        while (true)
+        {
+            const pid_t r = waitpid(pid, &estadoHijo, 0);
+            if (r == pid || (r < 0 && errno != EINTR)) break;
+        }
+        hijoTerminado = true;
+    }
+
     // Cerrar tuberías y esperar a los hilos
+    const unsigned long long descartadosVista = vista.descartados();
     close(fdEscritura);
     tailParar.store(true);
     hiloArchivo.join();
@@ -1324,6 +1780,8 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
     vista.detener();
     vistaActiva = false;
     actualizar([](EstadoMotor &e) { e.preview_activa = false; });
+    if (descartadosVista > 0)
+        log("Vista previa: " + std::to_string(descartadosVista) + " unidad(es) descartada(s) en total.");
 
     const int codigoSalida = WIFEXITED(estadoHijo) ? WEXITSTATUS(estadoHijo) : -1;
     log("dvgrab terminó con código " + std::to_string(codigoSalida) + ".");
@@ -1475,6 +1933,7 @@ bool Motor::ejecutar_captura(const OpcionesMotor &op, std::string *errorSalida)
         estado_.ruta_informe_txt = res.ruta_informe_txt;
         estado_.ruta_informe_json = res.ruta_informe_json;
         estado_.ruta_manifiesto = res.ruta_manifiesto;
+        estado_.ruta_sha256sums = res.ruta_sha256sums;
         estado_.formato = res.maestro.formato;
         estado_.bytes = res.maestro.bytes;
         estado_.duracion_s = res.maestro.duracion_s;
@@ -1495,6 +1954,7 @@ bool Motor::iniciar_redivision(const std::string &ruta_maestro, Formato formato,
         if (error) *error = "El maestro no existe: " + ruta_maestro;
         return false;
     }
+    detener_monitor_en_vivo();
     bool esperado = false;
     if (!ocupado_.compare_exchange_strong(esperado, true))
     {
@@ -1552,6 +2012,7 @@ bool Motor::iniciar_redivision(const std::string &ruta_maestro, Formato formato,
                 estado_.ruta_informe_txt = res.ruta_informe_txt;
                 estado_.ruta_informe_json = res.ruta_informe_json;
                 estado_.ruta_manifiesto = res.ruta_manifiesto;
+                estado_.ruta_sha256sums = res.ruta_sha256sums;
                 estado_.formato = res.maestro.formato;
                 estado_.bytes = res.maestro.bytes;
                 estado_.duracion_s = res.maestro.duracion_s;

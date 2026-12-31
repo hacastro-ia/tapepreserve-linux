@@ -15,8 +15,10 @@
 
 #include <atomic>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -28,6 +30,13 @@
 // ---------------------------------------------------------------------------
 // Estado de la aplicación
 // ---------------------------------------------------------------------------
+struct FrameVista
+{
+    std::vector<unsigned char> datos;
+    int ancho = 0;
+    int alto = 0;
+};
+
 struct App
 {
     GtkWidget *ventana = nullptr;
@@ -69,11 +78,23 @@ struct App
     std::string carpetaDestino;
     uint64_t guidSeleccionado = 0;   // GUID de la cámara encontrada (0 = primera)
     int formatoSeleccionado = 0;      // 0 Automático, 1 DV/Digital8, 2 HDV
-    std::shared_ptr<std::atomic<bool>> vistaPendiente;
+    std::mutex vistaMtx;
+    std::shared_ptr<FrameVista> vistaUltima;   // siempre se muestra el último fotograma recibido
+    bool vistaIdleProgramado = false;
     std::string ultimoRegistro;
     std::string firmaEscenas;
     std::string ultimaFase;
     std::string claveBotones;
+    gint64 estadoTemporalHasta = 0;
+    std::string estadoTemporalFase;
+    bool estadoCamEnCaptura = false;
+
+    // Monitor en vivo (vista previa sin capturar, dvgrab pasivo -> ffmpeg).
+    tp::Formato formatoCamara = tp::FORMATO_AUTO;
+    tp::Formato monitorFormato = tp::FORMATO_AUTO;
+    uint64_t monitorGuid = 0;
+    bool monitorActivo = false;
+    gint64 monitorReintentoHasta = 0;
 };
 
 static App *g_app = nullptr;
@@ -85,13 +106,6 @@ struct InfoResultado
     bool ok = false;
     tp::InfoDispositivo info;
     std::string error;
-};
-
-struct FrameVista
-{
-    std::vector<unsigned char> datos;
-    int ancho = 0;
-    int alto = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -131,6 +145,28 @@ static void ponerTextoVista(GtkWidget *tv, const std::string &texto)
 {
     GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
     gtk_text_buffer_set_text(b, texto.c_str(), -1);
+}
+
+static bool enSimulacion()
+{
+    const char *s = getenv("TAPEPRESERVE_SIMULAR");
+    return s && *s && strcmp(s, "0") != 0;
+}
+
+static void limpiarVista(const std::string &texto)
+{
+    if (!g_app) return;
+    {
+        std::lock_guard<std::mutex> lk(g_app->vistaMtx);
+        g_app->vistaUltima.reset();
+        g_app->vistaIdleProgramado = false;
+    }
+    if (g_app->vistaImagen) gtk_image_clear(GTK_IMAGE(g_app->vistaImagen));
+    if (g_app->lblSinSenal)
+    {
+        ponerTexto(g_app->lblSinSenal, texto);
+        gtk_widget_show(g_app->lblSinSenal);
+    }
 }
 
 static void anexarTextoVista(GtkWidget *tv, const std::string &texto)
@@ -213,21 +249,38 @@ static void establecerEstadoUI(const std::string &texto, const char *clase)
     cambiarColorEstado(g_app->lblEstado, clase);
 }
 
+// Mensaje que el temporizador no debe sobrescribir mientras siga en la misma fase.
+static void establecerEstadoTemporal(const std::string &texto, const char *clase, int ms)
+{
+    establecerEstadoUI(texto, clase);
+    if (!g_app) return;
+    g_app->estadoTemporalHasta = g_get_monotonic_time() + (gint64)ms * 1000;
+    g_app->estadoTemporalFase = g_motor ? g_motor->estado().fase : std::string();
+}
+
 
 // ---------------------------------------------------------------------------
 // Vista previa: fotograma RGBA recibido en un hilo de ffmpeg
 // ---------------------------------------------------------------------------
-static gboolean mostrarFrameIdle(gpointer p)
+static gboolean mostrarFrameIdle(gpointer)
 {
-    FrameVista *f = static_cast<FrameVista *>(p);
-    if (g_app && g_app->vistaImagen && f)
+    if (!g_app) return G_SOURCE_REMOVE;
+    std::shared_ptr<FrameVista> f;
     {
-        GdkPixbuf *pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, f->ancho, f->alto);
+        std::lock_guard<std::mutex> lk(g_app->vistaMtx);
+        f = g_app->vistaUltima;
+        g_app->vistaUltima.reset();
+        g_app->vistaIdleProgramado = false;
+    }
+    if (g_app->vistaImagen && f && f->ancho > 0 && f->alto > 0 &&
+        f->datos.size() >= (size_t)f->ancho * (size_t)f->alto * 3)
+    {
+        GdkPixbuf *pb = gdk_pixbuf_new(GDK_COLORSPACE_RGB, FALSE, 8, f->ancho, f->alto);
         if (pb)
         {
             guchar *pix = gdk_pixbuf_get_pixels(pb);
             const int fila = gdk_pixbuf_get_rowstride(pb);
-            const int anchoBytes = f->ancho * 4;
+            const int anchoBytes = f->ancho * 3;
             for (int y = 0; y < f->alto; y++)
             {
                 memcpy(pix + (size_t)y * (size_t)fila,
@@ -238,9 +291,7 @@ static gboolean mostrarFrameIdle(gpointer p)
             g_object_unref(pb);
             gtk_widget_hide(g_app->lblSinSenal);
         }
-        if (g_app->vistaPendiente) g_app->vistaPendiente->store(false);
     }
-    delete f;
     return G_SOURCE_REMOVE;
 }
 
@@ -287,6 +338,7 @@ static gboolean aplicarInfoIdle(gpointer p)
     if (!r->ok)
     {
         g_app->guidSeleccionado = 0;
+        g_app->formatoCamara = tp::FORMATO_AUTO;
         ponerTexto(g_app->lblCamara, "Sin cámara");
         ponerTexto(g_app->lblFabricante, "Conecta la cámara FireWire y enciéndela en modo VTR/PLAY");
         ponerTexto(g_app->lblFormatoCam, "Formato: —");
@@ -299,6 +351,7 @@ static gboolean aplicarInfoIdle(gpointer p)
 
     const tp::InfoDispositivo &info = r->info;
     g_app->guidSeleccionado = info.guid;
+    g_app->formatoCamara = info.formato_actual;
     ponerTexto(g_app->lblCamara, info.nombre);
     {
         std::string linea = info.fabricante;
@@ -329,7 +382,10 @@ static gboolean aplicarInfoIdle(gpointer p)
 
     if (info.info_ok)
     {
-        ponerTexto(g_app->lblEstadoCam, info.estado_transporte + " · TC " + info.timecode);
+        std::string estadoCam = info.estado_transporte;
+        if (!info.timecode.empty() && info.timecode != "--:--:--:--")
+            estadoCam += " · TC " + info.timecode;
+        ponerTexto(g_app->lblEstadoCam, estadoCam);
         cambiarColorEstado(g_app->lblEstadoCam, "bueno");
     }
     else
@@ -356,6 +412,70 @@ static void consultarDispositivoAsync()
 static gboolean consultaInicial(gpointer) { consultarDispositivoAsync(); return G_SOURCE_REMOVE; }
 static gboolean consultaDiferida(gpointer) { consultarDispositivoAsync(); return G_SOURCE_REMOVE; }
 
+// Mantiene activo el monitor en vivo (dvgrab pasivo -> ffmpeg) cuando no hay
+// captura en curso. No envía órdenes AV/C: en modo cámara se ve el directo y
+// en modo VTR se ve la cinta cuando el usuario pulsa Reproducir o rebobina.
+static void asegurarMonitor()
+{
+    if (!g_motor || !g_app) return;
+    if (enSimulacion()) return;
+    if (g_motor->ocupado() || g_consultando.load()) return;
+
+    if (g_app->guidSeleccionado == 0)
+    {
+        if (g_motor->monitor_activo()) g_motor->detener_monitor_en_vivo();
+        g_app->monitorActivo = false;
+        return;
+    }
+
+    tp::Formato formato = tp::FORMATO_AUTO;
+    if (g_app->formatoSeleccionado == 1) formato = tp::FORMATO_DV;
+    else if (g_app->formatoSeleccionado == 2) formato = tp::FORMATO_HDV;
+    else formato = g_app->formatoCamara;
+    if (formato == tp::FORMATO_AUTO)
+    {
+        if (g_motor->monitor_activo()) g_motor->detener_monitor_en_vivo();
+        g_app->monitorActivo = false;
+        return;
+    }
+
+    const bool activo = g_motor->monitor_activo();
+    if (activo && g_app->monitorActivo &&
+        g_app->monitorGuid == g_app->guidSeleccionado &&
+        g_app->monitorFormato == formato)
+        return;
+
+    const gint64 ahora = g_get_monotonic_time();
+    if (!activo && g_app->monitorActivo)
+    {
+        // El monitor terminó por su cuenta (cámara desconectada o error).
+        g_app->monitorActivo = false;
+        g_app->monitorReintentoHasta = ahora + 3 * G_USEC_PER_SEC;
+        limpiarVista("SIN SEÑAL\nReconecta la cámara o pulsa Reproducir.");
+        return;
+    }
+    if (!activo && ahora < g_app->monitorReintentoHasta) return;
+
+    if (activo) g_motor->detener_monitor_en_vivo();
+    limpiarVista("SIN SEÑAL\nEn directo: pulsa Reproducir o usa el modo cámara.");
+
+    std::string err;
+    if (g_motor->iniciar_monitor_en_vivo(g_app->guidSeleccionado, formato,
+                                          tp::VistaPrevia::buscarFfmpeg(), &err))
+    {
+        g_app->monitorActivo = true;
+        g_app->monitorGuid = g_app->guidSeleccionado;
+        g_app->monitorFormato = formato;
+        g_app->monitorReintentoHasta = 0;
+    }
+    else
+    {
+        g_app->monitorActivo = false;
+        g_app->monitorReintentoHasta = ahora + 3 * G_USEC_PER_SEC;
+        establecerEstadoTemporal("Monitor en vivo no disponible: " + err, "aviso", 3000);
+    }
+}
+
 static gboolean temporizadorDispositivo(gpointer)
 {
     if (g_motor && !g_motor->ocupado() && !g_consultando.load())
@@ -369,7 +489,7 @@ static void onTransporte(GtkButton *b, gpointer datos)
     if (!g_motor) return;
     if (g_consultando.load())
     {
-        establecerEstadoUI("Detectando cámara… espera un momento.", "aviso");
+        establecerEstadoTemporal("Detectando cámara… espera un momento.", "aviso", 1500);
         return;
     }
     const int tag = GPOINTER_TO_INT(datos);
@@ -383,7 +503,7 @@ static void onTransporte(GtkButton *b, gpointer datos)
         }
         else
         {
-            establecerEstadoUI("Durante la captura usa Pausa o Detener.", "aviso");
+            establecerEstadoTemporal("Durante la captura usa Pausa o Detener.", "aviso", 1500);
         }
         return;
     }
@@ -397,12 +517,12 @@ static void onTransporte(GtkButton *b, gpointer datos)
     if (g_motor->comando_transporte(comandos[tag], g_app->guidSeleccionado, &err))
     {
         std::string msg = std::string("Comando «") + nombres[tag] + "» enviado.";
-        establecerEstadoUI(msg, "atenuado");
+        establecerEstadoTemporal(msg, "atenuado", 1500);
         g_timeout_add(1200, consultaDiferida, nullptr);
     }
     else
     {
-        establecerEstadoUI("No se pudo: " + err, "peligro");
+        establecerEstadoTemporal("No se pudo: " + err, "peligro", 4000);
     }
 }
 
@@ -440,6 +560,11 @@ static void onCambiarFormato(GtkButton *, gpointer)
                    : g_app->formatoSeleccionado == 1 ? "Formato: DV / Digital8"
                    : "Formato: HDV";
     gtk_button_set_label(GTK_BUTTON(g_app->btnFormato), t);
+    // Reiniciar el monitor con el formato elegido en el siguiente ciclo de UI.
+    if (g_motor && g_motor->monitor_activo()) g_motor->detener_monitor_en_vivo();
+    g_app->monitorActivo = false;
+    g_app->monitorReintentoHasta = 0;
+    limpiarVista("SIN SEÑAL\nEn directo: pulsa Reproducir o usa el modo cámara.");
 }
 
 static void onAbrirCarpeta(GtkButton *, gpointer)
@@ -452,7 +577,7 @@ static void onAbrirCarpeta(GtkButton *, gpointer)
     }
     if (!tp::existeDirectorio(ruta))
     {
-        establecerEstadoUI("La carpeta todavía no existe.", "aviso");
+        establecerEstadoTemporal("La carpeta todavía no existe.", "aviso", 2500);
         return;
     }
     // Se abre con xdg-open y con stdout/stderr a /dev/null para que los mensajes
@@ -478,7 +603,7 @@ static void onRedividir(GtkButton *, gpointer)
     if (!g_motor || g_motor->ocupado()) return;
     if (g_consultando.load())
     {
-        establecerEstadoUI("Detectando cámara… espera un momento.", "aviso");
+        establecerEstadoTemporal("Detectando cámara… espera un momento.", "aviso", 1500);
         return;
     }
 
@@ -531,7 +656,8 @@ static void onRedividir(GtkButton *, gpointer)
     g_app->firmaEscenas.clear();
     ponerTextoVista(g_app->tvRegistro, "");
     ponerTextoVista(g_app->tvEscenas, "Procesando…");
-    establecerEstadoUI("Procesando escenas e informe…", "aviso");
+    g_app->monitorActivo = false;
+    establecerEstadoTemporal("Procesando escenas e informe…", "aviso", 1000);
 }
 
 static void onCapturar(GtkButton *, gpointer)
@@ -543,13 +669,13 @@ static void onCapturar(GtkButton *, gpointer)
         if (e.fase == "capturando")
         {
             g_motor->detener_captura();
-            establecerEstadoUI("Deteniendo captura y cerrando archivo…", "aviso");
+            establecerEstadoTemporal("Deteniendo captura y cerrando archivo…", "aviso", 20000);
         }
         return;
     }
     if (g_consultando.load())
     {
-        establecerEstadoUI("Detectando cámara… espera un momento.", "aviso");
+        establecerEstadoTemporal("Detectando cámara… espera un momento.", "aviso", 1500);
         return;
     }
 
@@ -598,9 +724,8 @@ static void onCapturar(GtkButton *, gpointer)
     g_app->firmaEscenas.clear();
     ponerTextoVista(g_app->tvRegistro, "");
     ponerTextoVista(g_app->tvEscenas, "Capturando…");
-    gtk_image_clear(GTK_IMAGE(g_app->vistaImagen));
-    gtk_widget_show(g_app->lblSinSenal);
-    g_app->vistaPendiente->store(false);
+    limpiarVista("SIN SEÑAL\nEsperando señal de vídeo…");
+    g_app->monitorActivo = false;
 
     std::string err;
     if (!g_motor->iniciar_captura(op, &err))
@@ -648,11 +773,29 @@ static gboolean timerUI(gpointer)
         anexarTextoVista(g_app->tvRegistro, delta);
     }
 
-    // Tira LCD
+    const bool capturando = (e.fase == "capturando");
+    const bool procesando = (e.fase == "procesando");
+
+    // Tira LCD. En modo monitor (sin capturar) el flujo TS que se ve en vivo no
+    // se escribe en disco: se muestra «EN VIVO» en lugar de un tamaño creciente.
+    // Durante la captura se muestra el tamaño legible y los bytes exactos.
     ponerTexto(g_app->lblTimecode, e.timecode.empty() ? "--:--:--:--" : e.timecode);
     ponerTexto(g_app->lblFecha, e.fecha_hora.empty() ? "—" : e.fecha_hora);
     ponerTexto(g_app->lblDuracion, tp::duracionHMS(e.duracion_s));
-    ponerTexto(g_app->lblTamano, tp::humanSize(e.bytes));
+    if (capturando || procesando || (!g_app->monitorActivo && e.bytes > 0))
+    {
+        const std::string tam = tp::humanSize(e.bytes) + "\n" +
+                                 std::to_string((unsigned long long)e.bytes) + " bytes";
+        ponerTexto(g_app->lblTamano, tam);
+    }
+    else if (g_app->monitorActivo)
+    {
+        ponerTexto(g_app->lblTamano, "EN VIVO");
+    }
+    else
+    {
+        ponerTexto(g_app->lblTamano, "—");
+    }
     ponerTexto(g_app->lblLibre, e.libre_ok ? tp::humanSize(e.libre_bytes) : "—");
     {
         unsigned long long errs = e.cc_errors + e.dropped + e.wrong_mode;
@@ -662,8 +805,27 @@ static gboolean timerUI(gpointer)
         cambiarColorEstado(g_app->lblErrores, errs > 0 ? "aviso" : "bueno");
     }
 
-    const bool capturando = (e.fase == "capturando");
-    const bool procesando = (e.fase == "procesando");
+    // Panel CÁMARA: durante la captura muestra el estado y el timecode en vivo en
+    // lugar de la última consulta AV/C en reposo.
+    if (capturando)
+    {
+        const std::string tc = e.timecode.empty() ? "--:--:--:--" : e.timecode;
+        ponerTexto(g_app->lblEstadoCam, std::string(e.pausado ? "En pausa" : "Capturando") + " · TC " + tc);
+        cambiarColorEstado(g_app->lblEstadoCam, e.pausado ? "aviso" : "bueno");
+        g_app->estadoCamEnCaptura = true;
+    }
+    else if (procesando)
+    {
+        ponerTexto(g_app->lblEstadoCam, "Procesando captura…");
+        cambiarColorEstado(g_app->lblEstadoCam, "aviso");
+        g_app->estadoCamEnCaptura = true;
+    }
+    else if (g_app->estadoCamEnCaptura)
+    {
+        g_app->estadoCamEnCaptura = false;
+        ponerTexto(g_app->lblEstadoCam, "Detenida");
+        cambiarColorEstado(g_app->lblEstadoCam, "atenuado");
+    }
 
     // Solo se re-estilizan los botones cuando cambia el estado, para no cargar la CPU.
     const std::string claveBotones = e.fase + "|" + (e.pausado ? "1" : "0");
@@ -687,7 +849,7 @@ static gboolean timerUI(gpointer)
             ponerSensible(g_app->btnFormato, false);
             ponerSensible(g_app->btnRedividir, false);
             ponerSensible(g_app->campoEtiqueta, false);
-            ponerSensible(g_app->btnAbrir, true);
+            ponerSensible(g_app->btnAbrir, false);
         }
         else if (procesando)
         {
@@ -705,7 +867,7 @@ static gboolean timerUI(gpointer)
             ponerSensible(g_app->btnFormato, false);
             ponerSensible(g_app->btnRedividir, false);
             ponerSensible(g_app->campoEtiqueta, false);
-            ponerSensible(g_app->btnAbrir, true);
+            ponerSensible(g_app->btnAbrir, false);
         }
         else
         {
@@ -729,32 +891,38 @@ static gboolean timerUI(gpointer)
 
     }
 
-    // Estado de la cabecera
-    if (capturando)
+    // Estado de la cabecera. Los mensajes temporales (p. ej. «Deteniendo captura…»)
+    // no se sobrescriben hasta que caducan o cambia la fase.
+    const bool estadoTemporalVigente =
+        g_get_monotonic_time() < g_app->estadoTemporalHasta && e.fase == g_app->estadoTemporalFase;
+    if (!estadoTemporalVigente)
     {
-        if (e.pausado) establecerEstadoUI("Captura en pausa", "aviso");
+        if (capturando)
+        {
+            if (e.pausado) establecerEstadoUI("Captura en pausa", "aviso");
+            else
+            {
+                char b[96];
+                snprintf(b, sizeof(b), "Capturando… %.1f MB/s", e.velocidad_mb_s);
+                establecerEstadoUI(b, "acento");
+            }
+        }
+        else if (procesando)
+        {
+            establecerEstadoUI("Procesando escenas e informe…", "aviso");
+        }
+        else if (e.fase == "error")
+        {
+            establecerEstadoUI("ERROR: " + e.mensaje, "peligro");
+        }
+        else if (e.fase == "terminado")
+        {
+            establecerEstadoUI("Listo: captura y división terminadas.", "bueno");
+        }
         else
         {
-            char b[96];
-            snprintf(b, sizeof(b), "Capturando… %.1f MB/s", e.velocidad_mb_s);
-            establecerEstadoUI(b, "acento");
+            establecerEstadoUI("Listo.", "atenuado");
         }
-    }
-    else if (procesando)
-    {
-        establecerEstadoUI("Procesando escenas e informe…", "aviso");
-    }
-    else if (e.fase == "error")
-    {
-        establecerEstadoUI("ERROR: " + e.mensaje, "peligro");
-    }
-    else if (e.fase == "terminado")
-    {
-        establecerEstadoUI("Listo: captura y división terminadas.", "bueno");
-    }
-    else
-    {
-        establecerEstadoUI("Listo.", "atenuado");
     }
 
     // Los errores asíncronos se muestran en la cabecera y en el registro, nunca con
@@ -769,6 +937,10 @@ static gboolean timerUI(gpointer)
         g_app->firmaEscenas = firma;
         ponerTextoVista(g_app->tvEscenas, tablaEscenas(e.escenas));
     }
+
+    // Si no hay captura en curso, mantener la vista previa en vivo (modo cámara
+    // o reproducción de cinta) como un segundo monitor.
+    asegurarMonitor();
 
     return G_SOURCE_CONTINUE;
 }
@@ -796,39 +968,39 @@ static GtkWidget *crearFilaLcd(const char *titulo, GtkWidget **outValor, bool es
 static const char *kCss = R"CSS(
 window { background-color: #111214; }
 label { color: #e8e9e6; }
-.micro { color: #94969e; font-family: "DejaVu Sans Mono", monospace; font-size: 9px; }
+.micro { color: #b5b6be; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 9px; }
 .titulo { color: #39ff88; font-size: 19px; font-weight: 700; }
-.subtitulo { color: #94969e; font-family: "DejaVu Sans Mono", monospace; font-size: 9px; }
+.subtitulo { color: #b5b6be; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 9px; }
 .estado { color: #b5b6be; font-size: 11px; }
 .valor { color: #e8e9e6; font-size: 12px; font-weight: 500; }
 .atenuado { color: #b5b6be; font-size: 10px; }
-.tenue { color: #94969e; font-size: 11px; }
-.acento { color: #39ff88; font-family: "DejaVu Sans Mono", monospace; font-size: 10px; }
-.bueno { color: #49e2bb; }
+.tenue { color: #b5b6be; font-size: 11px; }
+.acento { color: #39ff88; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 10px; }
+.bueno { color: #39ff88; }
 .aviso { color: #ffbf68; }
 .peligro { color: #ff7887; }
+.violeta { color: #b49aff; }
 .panel { background-color: #191a1d; border: 1px solid #303236; border-radius: 8px; padding: 10px; }
 .pocillo { background-color: #0b0b0c; border: 1px solid #303236; border-radius: 8px; padding: 8px; }
 .lcd { background-color: #0b0b0c; border: 1px solid #303236; border-radius: 8px; padding: 6px 10px; }
-.lcd-titulo { color: #94969e; font-family: "DejaVu Sans Mono", monospace; font-size: 8px; }
-.lcd-valor { color: #e8e9e6; font-family: "DejaVu Sans Mono", monospace; font-size: 11px; }
-.lcd-tc { color: #39ff88; font-family: "DejaVu Sans Mono", monospace; font-size: 14px; font-weight: 700; }
+.lcd-titulo { color: #b5b6be; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 8px; }
+.lcd-valor { color: #e8e9e6; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 11px; }
+.lcd-tc { color: #39ff88; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 14px; font-weight: 700; }
 button { background-image: none; box-shadow: none; text-shadow: none; background-color: #24262a; color: #e8e9e6; border: 1px solid #303236; border-radius: 6px; padding: 5px 8px; font-size: 11px; font-weight: 500; }
 button:hover { background-color: #33363b; }
 button:disabled { color: #6b6c72; background-color: #1b1c1f; border-color: #24262a; }
 .btn-primario { background-color: #39ff88; color: #111214; border-color: #39ff88; font-weight: 700; }
-.btn-primario:hover { background-color: #88ffb4; }
+.btn-primario:hover { background-color: #39ff88; }
 .btn-peligro { background-color: #ff7887; color: #111214; border-color: #ff7887; font-weight: 700; }
-.btn-peligro:hover { background-color: #ff9aa5; }
+.btn-peligro:hover { background-color: #ff7887; }
 entry { background-color: #24262a; color: #e8e9e6; border: 1px solid #303236; border-radius: 6px; padding: 4px 6px; }
-textview, textview text { background-color: #191a1d; color: #b5b6be; font-family: "DejaVu Sans Mono", monospace; font-size: 10px; }
+textview, textview text { background-color: #191a1d; color: #b5b6be; font-family: "Menlo", "DejaVu Sans Mono", monospace; font-size: 10px; }
 scrolledwindow { border: none; }
 )CSS";
 
 static void crearInterfaz()
 {
     g_app->carpetaDestino = std::string(g_get_home_dir()) + "/TapePreserve";
-    g_app->vistaPendiente = std::make_shared<std::atomic<bool>>(false);
 
     g_app->ventana = gtk_window_new(GTK_WINDOW_TOPLEVEL);
     gtk_window_set_title(GTK_WINDOW(g_app->ventana), "TapePreserve");
@@ -964,7 +1136,7 @@ static void crearInterfaz()
     gtk_widget_set_valign(g_app->vistaImagen, GTK_ALIGN_CENTER);
     gtk_widget_set_hexpand(g_app->vistaImagen, TRUE);
     gtk_widget_set_vexpand(g_app->vistaImagen, TRUE);
-    g_app->lblSinSenal = gtk_label_new("SIN SEÑAL\nLa vista previa y el timecode en vivo aparecen al pulsar «CAPTURAR CINTA».");
+    g_app->lblSinSenal = gtk_label_new("SIN SEÑAL\nLa vista previa en vivo aparece al reproducir la cinta, en modo cámara o al pulsar «CAPTURAR CINTA».");
     gtk_label_set_justify(GTK_LABEL(g_app->lblSinSenal), GTK_JUSTIFY_CENTER);
     agregarClase(g_app->lblSinSenal, "tenue");
     gtk_widget_set_halign(g_app->lblSinSenal, GTK_ALIGN_CENTER);
@@ -990,6 +1162,8 @@ static void crearInterfaz()
     g_app->lblTamano = vLcd[3];
     g_app->lblLibre = vLcd[4];
     g_app->lblErrores = vLcd[5];
+    // El tamaño en captura ocupa dos líneas (tamaño legible + bytes exactos).
+    gtk_label_set_ellipsize(GTK_LABEL(g_app->lblTamano), PANGO_ELLIPSIZE_NONE);
     gtk_box_pack_start(GTK_BOX(der), plcd, FALSE, FALSE, 0);
 
     // Escenas
@@ -1023,16 +1197,25 @@ int main(int argc, char **argv)
     crearInterfaz();
 
     // Callback de vista previa: llega desde el hilo lector de ffmpeg.
-    std::shared_ptr<std::atomic<bool>> pend = g_app->vistaPendiente;
-    g_motor->set_callback_vista([pend](const unsigned char *datos, size_t n)
+    // Se guarda solo el último fotograma recibido; el callback idle lo pinta.
+    App *app = g_app;
+    g_motor->set_callback_vista([app](const unsigned char *datos, size_t n)
     {
-        bool esperado = false;
-        if (!pend->compare_exchange_strong(esperado, true)) return;  // ya hay un frame pendiente
-        FrameVista *f = new FrameVista();
+        std::shared_ptr<FrameVista> f = std::make_shared<FrameVista>();
         f->datos.assign(datos, datos + n);
         f->ancho = tp::VistaPrevia::kAncho;
         f->alto = tp::VistaPrevia::kAlto;
-        g_idle_add(mostrarFrameIdle, f);
+        bool programar = false;
+        {
+            std::lock_guard<std::mutex> lk(app->vistaMtx);
+            app->vistaUltima = f;
+            if (!app->vistaIdleProgramado)
+            {
+                app->vistaIdleProgramado = true;
+                programar = true;
+            }
+        }
+        if (programar) g_idle_add(mostrarFrameIdle, nullptr);
     });
 
     gtk_widget_show_all(g_app->ventana);
@@ -1046,5 +1229,6 @@ int main(int argc, char **argv)
     // El proceso termina ahora. No se destruyen g_motor/g_app para no invalidar
     // una consulta de cámara que pudiera estar terminando en segundo plano.
     g_motor->detener_captura();
+    g_motor->detener_monitor_en_vivo();
     return 0;
 }
