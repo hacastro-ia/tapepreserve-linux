@@ -460,9 +460,24 @@ static void hiloLecturaArchivo(const std::string &carpetaMaestro, const std::str
             if (frameSize == 0 && pendiente.size() >= 4)
             {
                 if (pendiente[0] == 0x1f && pendiente[1] == 0x07 && pendiente[2] == 0x00)
-                    frameSize = (pendiente[3] & 0x80) ? 144000 : 120000;
+                {
+                    // Tamaño según el bit DSF, verificado con la cabecera del siguiente fotograma.
+                    const size_t cand = (pendiente[3] & 0x80) ? 144000 : 120000;
+                    const size_t alt  = (cand == 120000) ? 144000 : 120000;
+                    auto cabeceraValida = [&](size_t off) -> bool
+                    {
+                        return pendiente.size() >= off + 3 &&
+                               pendiente[off] == 0x1f && pendiente[off + 1] == 0x07 && pendiente[off + 2] == 0x00;
+                    };
+                    if (pendiente.size() >= cand + 3)
+                        frameSize = cabeceraValida(cand) ? cand : (cabeceraValida(alt) ? alt : cand);
+                    else if (cabeceraValida(alt))
+                        frameSize = alt;
+                }
                 else if (pendiente.size() >= 144000)
+                {
                     frameSize = 120000;
+                }
             }
             if (frameSize > 0)
             {

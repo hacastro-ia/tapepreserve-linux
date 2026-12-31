@@ -25,6 +25,7 @@ static void uso()
            "USO:\n"
            "  sonda list\n"
            "  sonda info [--guid <hex>]\n"
+           "  sonda analizar <archivo> [--formato auto|dv|hdv]\n"
            "  sonda transporte <play|stop|pausa|rebobinar|adelantar|atras> [--guid <hex>]\n"
            "  sonda capturar [--segundos N] [--formato auto|dv|hdv] [--etiqueta X]\n"
            "                   [--destino <carpeta>] [--puerto N] [--guid <hex>]\n\n"
@@ -222,6 +223,32 @@ int main(int argc, char **argv)
         }
         return cmdInfo(guid);
     }
+    if (cmd == "analizar" || cmd == "analyze")
+    {
+        if (argc < 3) { fprintf(stderr, "error: falta el archivo a analizar\n"); return 2; }
+        const std::string ruta = argv[2];
+        tp::Formato formato = tp::FORMATO_AUTO;
+        for (int i = 3; i < argc; i++)
+        {
+            std::string a = argv[i];
+            if ((a == "--formato" || a == "--format") && i + 1 < argc)
+            {
+                std::string f = argv[++i];
+                if (f == "dv") formato = tp::FORMATO_DV;
+                else if (f == "hdv") formato = tp::FORMATO_HDV;
+                else formato = tp::FORMATO_AUTO;
+            }
+        }
+        std::string texto, err;
+        if (!tp::analizar_maestro(ruta, formato, &texto, &err))
+        {
+            fprintf(stderr, "error: %s\n", err.c_str());
+            return 1;
+        }
+        fputs(texto.c_str(), stdout);
+        return 0;
+    }
+
     if (cmd == "transporte" || cmd == "transport")
     {
         if (argc < 3) { fprintf(stderr, "error: falta el comando de transporte\n"); return 2; }

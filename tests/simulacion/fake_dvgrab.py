@@ -118,6 +118,7 @@ class GenTs:
         body[5] = 0xC0 | (th & 0x03)
         body[7] = bcd(d); body[8] = bcd(mo); body[9] = bcd(y % 100)
         body[10] = 0xFF
+        body[14] = 0x20  # bit de "no es inicio de escena" en el AUX de Sony
         body[11] = bcd(s); body[12] = bcd(mi); body[13] = bcd(h)
         p = bytes([0x00, 0x00, 0x01, 0xBF, 0x00, 0x40]) + bytes(body)
         self.agregar(p, 0x103)

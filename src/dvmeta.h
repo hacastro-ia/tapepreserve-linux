@@ -31,6 +31,10 @@ struct TapeMeta
     // Tape SMPTE timecode (rec-run), independent of the wall-clock above.
     bool haveTc = false;
     int  tcH = 0, tcM = 0, tcS = 0, tcF = 0;
+
+    // Sony HDV AUX: marca de inicio de escena (bit 0x20 de body[43] a 0).
+    // En DV no se rellena (queda false).
+    bool sceneStart = false;
 };
 
 // Live diagnostics for an HDV (MPEG-2 TS) capture, accumulated by HdvTsParser as
@@ -67,6 +71,10 @@ struct HdvStats
     int    frameRateCode = 0;     // raw 4-bit MPEG-2 frame_rate_code
     double frameRate     = 0.0;   // frames per second
     int    bitRate       = 0;     // bits per second
+
+    // Timecode del GOP header de MPEG-2 (respaldo si no hay AUX).
+    bool   haveGopTc      = false;
+    int    gopTcH = 0, gopTcM = 0, gopTcS = 0, gopTcF = 0;
 };
 
 // Parse one raw DV frame (DIF). Fills whatever it finds into *out and returns
@@ -97,6 +105,9 @@ private:
     int      seqNeed_  = 0;           // sequence_header bytes still to collect
     int      seqGot_   = 0;
     uint8_t  seqBuf_[7] = {0};        // bytes following a 00 00 01 B3 start code
+    int      gopNeed_  = 0;           // GOP header bytes still to collect
+    int      gopGot_   = 0;
+    uint8_t  gopBuf_[4] = {0};        // bytes following a 00 00 01 B8 start code
 };
 
 } // namespace tapecap

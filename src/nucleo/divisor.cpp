@@ -555,6 +555,12 @@ static bool escanearHdv(const std::string &ruta, const OpcionesDivision &op,
                     corte = cortarPorMeta(anterior, m, op.tolerancia_fecha_s, op.tolerancia_tc_frames,
                                            fpsNominal, fotEsperados, segEsperados, &causa);
                 }
+                // Marca de inicio de escena del AUX de Sony: flanco de subida.
+                if (!corte && m.sceneStart && !ultimaMetaLeida.sceneStart)
+                {
+                    corte = true;
+                    causa = "inicio_escena";
+                }
                 if (corte)
                 {
                     CambioMeta cm;
@@ -739,6 +745,7 @@ std::string causaCorteHumana(const std::string &slug)
     if (slug == "cambio_fecha_hora") return "cambio de fecha/hora de grabación";
     if (slug == "salto_timecode") return "salto de timecode";
     if (slug == "cambio_fecha_hora_y_salto_timecode") return "cambio de fecha/hora y salto de timecode";
+    if (slug == "inicio_escena") return "inicio de escena (marca del flujo)";
     if (slug == "sin_metadatos") return "sin metadatos";
     return slug;
 }

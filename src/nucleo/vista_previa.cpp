@@ -27,7 +27,7 @@ struct VistaPrevia::Impl
 {
     enum
     {
-        kCapacidad = 8 * 1024 * 1024,
+        kCapacidad = 32 * 1024 * 1024,
         kBytesFotograma = VistaPrevia::kAncho * VistaPrevia::kAlto * 4
     };
 
@@ -136,7 +136,7 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("-loglevel");
     args.push_back("quiet");
     args.push_back("-probesize");
-    args.push_back("262144");
+    args.push_back("1048576");
     args.push_back("-analyzeduration");
     args.push_back("0");
     args.push_back("-f");
@@ -147,7 +147,7 @@ bool VistaPrevia::iniciar(const std::string &ruta_ffmpeg, bool hdv,
     args.push_back("-vf");
     char filtro[256];
     snprintf(filtro, sizeof(filtro),
-             "fps=15,scale=iw*sar:ih,scale=%d:%d:force_original_aspect_ratio=decrease,"
+             "scale=iw*sar:ih:flags=fast_bilinear,scale=%d:%d:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
              "pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1",
              VistaPrevia::kAncho, VistaPrevia::kAlto, VistaPrevia::kAncho, VistaPrevia::kAlto);
     args.push_back(filtro);

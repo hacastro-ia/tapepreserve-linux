@@ -36,7 +36,8 @@ DIV_SRCS   := src/dvmeta.cpp \
               src/nucleo/comun.cpp \
               src/nucleo/informe.cpp \
               src/nucleo/divisor.cpp \
-              src/nucleo/dvgrab_util.cpp
+              src/nucleo/dvgrab_util.cpp \
+              src/nucleo/analizador.cpp
 CORE_SRCS  := $(DIV_SRCS) \
               src/nucleo/vista_previa.cpp \
               src/nucleo/motor_linux.cpp

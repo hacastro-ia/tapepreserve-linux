@@ -232,6 +232,8 @@ static bool scanAux(const uint8_t *b, int len, TapeMeta *out)
 
         out->haveDate = true;
         out->year = year; out->month = month; out->day = day;
+        if (i + 14 < len)
+            out->sceneStart = ((b[i + 14] & 0x20) == 0);
         if (clockOk) { out->hour = hr; out->minute = min; out->second = sec; }
         else         { out->hour = 0;  out->minute = 0;   out->second = 0; }
         if (tcOk)
@@ -242,6 +244,20 @@ static bool scanAux(const uint8_t *b, int len, TapeMeta *out)
         return true;
     }
     return false;
+}
+
+// Decodifica los 4 bytes que siguen a 00 00 01 B8 (GOP header): time_code.
+static void parseGopTc(const uint8_t *b, HdvStats *s)
+{
+    const int h  = (b[0] >> 2) & 0x1F;
+    const int mi = ((b[0] & 0x03) << 4) | (b[1] >> 4);
+    const int se = ((b[1] & 0x07) << 3) | (b[2] >> 5);
+    const int fr = ((b[2] & 0x1F) << 1) | (b[3] >> 7);
+    if (h <= 23 && mi <= 59 && se <= 59 && fr <= 29)
+    {
+        s->haveGopTc = true;
+        s->gopTcH = h; s->gopTcM = mi; s->gopTcS = se; s->gopTcF = fr;
+    }
 }
 
 void HdvTsParser::Feed(const uint8_t *p)
@@ -315,6 +331,15 @@ void HdvTsParser::Feed(const uint8_t *p)
                     seqNeed_ = 0;
                 }
             }
+            if (gopNeed_ > 0)
+            {
+                gopBuf_[gopGot_++] = byte;
+                if (gopGot_ >= (int)sizeof(gopBuf_))
+                {
+                    parseGopTc(gopBuf_, &stats_);
+                    gopNeed_ = 0;
+                }
+            }
 
             if (vidShift_ == 0x00000100)        // picture_start_code
             {
@@ -326,6 +351,8 @@ void HdvTsParser::Feed(const uint8_t *p)
                 if (stats_.gops > 0) stats_.lastGopPictures = gopPics_;
                 gopPics_ = 0;
                 stats_.gops++;
+                gopNeed_ = 4;
+                gopGot_ = 0;
             }
             else if (vidShift_ == 0x000001b3 && !stats_.haveSeq)  // sequence_header
             {
@@ -355,9 +382,27 @@ void HdvTsParser::Feed(const uint8_t *p)
 
 bool HdvTsParser::Latest(TapeMeta *out) const
 {
-    if (!have_) return false;
-    *out = meta_;
-    return true;
+    if (have_)
+    {
+        *out = meta_;
+        if (!out->haveTc && stats_.haveGopTc)
+        {
+            out->haveTc = true;
+            out->tcH = stats_.gopTcH; out->tcM = stats_.gopTcM;
+            out->tcS = stats_.gopTcS; out->tcF = stats_.gopTcF;
+        }
+        return true;
+    }
+    if (stats_.haveGopTc)
+    {
+        TapeMeta m;
+        m.haveTc = true;
+        m.tcH = stats_.gopTcH; m.tcM = stats_.gopTcM;
+        m.tcS = stats_.gopTcS; m.tcF = stats_.gopTcF;
+        *out = m;
+        return true;
+    }
+    return false;
 }
 
 } // namespace tapecap

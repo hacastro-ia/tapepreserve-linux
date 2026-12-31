@@ -122,6 +122,9 @@ bool procesar_maestro(const std::string &ruta_maestro, Formato formato,
 
 std::string causaCorteHumana(const std::string &slug);
 
+// Diagnóstico legible de un maestro (lo usa 'sonda analizar'). No modifica el archivo.
+bool analizar_maestro(const std::string &ruta, Formato formato, std::string *texto, std::string *error);
+
 // Persistencia de los datos de captura (errores, motivo, espacio libre) para
 // que «Volver a dividir» pueda regenerar el informe sin recapturar.
 bool escribirCapturaTxt(const std::string &carpeta_cinta, const DatosCaptura &captura,

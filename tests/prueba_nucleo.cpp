@@ -134,7 +134,7 @@ struct GenTs
         }
         agregar(p, 0x101, true, &ccVideo);
     }
-    void aux(int y, int mo, int d, int h, int mi, int s, int tch, int tcm, int tcs, int tcf)
+    void aux(int y, int mo, int d, int h, int mi, int s, int tch, int tcm, int tcs, int tcf, bool marcarInicio = false)
     {
         std::vector<unsigned char> p;
         p.push_back(0x00); p.push_back(0x00); p.push_back(0x01); p.push_back(0xBF);
@@ -150,6 +150,7 @@ struct GenTs
         body[8] = (unsigned char)bcd(mo);
         body[9] = (unsigned char)bcd(y % 100);
         body[10] = 0xFF;
+        body[14] = marcarInicio ? 0x00 : 0x20;   // bit 0x20: 0 = inicio de escena (AUX Sony)
         body[11] = (unsigned char)bcd(s);
         body[12] = (unsigned char)bcd(mi);
         body[13] = (unsigned char)bcd(h);
@@ -251,6 +252,31 @@ static void probarDvPal(const std::string &base)
         check(res.escenas[0].archivo == "2010-10-29_14-09-26.dv", "nombre escena PAL: " + res.escenas[0].archivo);
 }
 
+static void probarHdvMarcaEscena(const std::string &base)
+{
+    printf("\n=== PRUEBA HDV: marca de inicio de escena (mismos metadatos) ===\n");
+    std::string carpeta = base + "/hdv_marca";
+    tp::crearDirectorios(carpeta + "/maestro", nullptr);
+    std::string maestro = carpeta + "/maestro/MAESTRO_marca.m2t";
+    GenTs g;
+    for (int gop = 0; gop < 4; gop++)
+    {
+        g.pat(); g.pmt();
+        int tc = gop * 2;
+        g.aux(2010, 10, 29, 14, 9, 26, 0, 0, tc / 25, tc % 25, gop == 2);
+        g.videoGop();
+    }
+    escribirTodo(maestro, g.datos);
+    tp::DatosCaptura cap; cap.etiqueta = "MarcaEscena";
+    tp::OpcionesDivision op; tp::ResultadoDivision res;
+    bool ok = tp::procesar_maestro(maestro, tp::FORMATO_HDV, carpeta, op, cap, &res);
+    check(ok, "procesar_maestro HDV con marca de escena");
+    if (!ok) return;
+    check(res.escenas.size() == 2, "2 escenas por marca de inicio (mismos metadatos): " + std::to_string(res.escenas.size()));
+    if (res.escenas.size() == 2)
+        check(res.escenas[1].causa_corte == "inicio_escena", "escena 2 causa inicio_escena: " + res.escenas[1].causa_corte);
+}
+
 static void probarHdv(const std::string &base)
 {
     printf("\n=== PRUEBA HDV (10 GOPs, 2 escenas) ===\n");
@@ -340,6 +366,7 @@ int main(int argc, char **argv)
     probarDv(base);
     probarDvPal(base);
     probarHdv(base);
+    probarHdvMarcaEscena(base);
     check(tp::sanitizarEtiqueta("Cinta ñandú 2005 / A") == "Cinta-nandu-2005-A", "sanitizarEtiqueta con acentos y barra");
     check(tp::formatoPorExtension("x.dv") == tp::FORMATO_DV && tp::formatoPorExtension("x.M2T") == tp::FORMATO_HDV, "formatoPorExtension");
 

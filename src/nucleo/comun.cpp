@@ -328,7 +328,7 @@ long long metaTcFrames(const tapecap::TapeMeta &m, int fpsNominal)
 
 bool mismaMeta(const tapecap::TapeMeta &a, const tapecap::TapeMeta &b)
 {
-    if (a.haveDate != b.haveDate || a.haveTc != b.haveTc) return false;
+    if (a.haveDate != b.haveDate || a.haveTc != b.haveTc || a.sceneStart != b.sceneStart) return false;
     if (a.haveDate &&
         (a.year != b.year || a.month != b.month || a.day != b.day ||
          a.hour != b.hour || a.minute != b.minute || a.second != b.second))
