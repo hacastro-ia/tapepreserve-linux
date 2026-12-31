@@ -62,7 +62,7 @@ static std::vector<unsigned char> leerTodo(const std::string &ruta)
     long n = ftell(f);
     fseek(f, 0, SEEK_SET);
     d.resize((size_t)n);
-    if (n > 0) fread(d.data(), 1, (size_t)n, f);
+    if (n > 0 && fread(d.data(), 1, (size_t)n, f) != (size_t)n) d.clear();
     fclose(f);
     return d;
 }
@@ -176,7 +176,7 @@ static void probarDv(const std::string &base)
         else { int t = 18 * 3600 + 45 * 60 + 12 + local / 30; h = t / 3600; mi = (t / 60) % 60; s = t % 60; }
         int tc = local; // reinicia en cada escena
         std::vector<unsigned char> fr = frameDv(false, y, mo, d, h, mi, s, 0, 0, tc / 30, tc % 30);
-        fwrite(fr.data(), 1, fr.size(), f);
+        if (fwrite(fr.data(), 1, fr.size(), f) != fr.size()) { printf("FALLO: escritura del DV sintético\n"); fallos++; }
     }
     fclose(f);
 
@@ -237,7 +237,7 @@ static void probarDvPal(const std::string &base)
     for (int i = 0; i < 60; i++)
     {
         std::vector<unsigned char> fr = frameDv(true, 2010, 10, 29, 14, 9, 26 + i / 25, 0, 0, (i / 25) % 60, i % 25);
-        fwrite(fr.data(), 1, fr.size(), f);
+        if (fwrite(fr.data(), 1, fr.size(), f) != fr.size()) { printf("FALLO: escritura del DV PAL sintético\n"); fallos++; }
     }
     fclose(f);
     tp::DatosCaptura cap; cap.etiqueta = "PruebaPAL";
