@@ -466,11 +466,21 @@ static void onAbrirCarpeta(GtkButton *, gpointer)
         establecerEstadoUI("La carpeta todavía no existe.", "aviso");
         return;
     }
-    gchar *uri = g_filename_to_uri(ruta.c_str(), nullptr, nullptr);
-    if (uri)
+    // Se abre con xdg-open y con stdout/stderr a /dev/null para que los mensajes
+    // de Nemo/Samba no ensucien la terminal desde la que se lanzó la app.
+    gchar *argv[] = { (gchar *)"xdg-open", (gchar *)ruta.c_str(), nullptr };
+    GError *err = nullptr;
+    if (!g_spawn_async(nullptr, argv, nullptr,
+                        (GSpawnFlags)(G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL | G_SPAWN_SEARCH_PATH),
+                        nullptr, nullptr, nullptr, &err))
     {
-        g_app_info_launch_default_for_uri(uri, nullptr, nullptr);
-        g_free(uri);
+        if (err) g_error_free(err);
+        gchar *uri = g_filename_to_uri(ruta.c_str(), nullptr, nullptr);
+        if (uri)
+        {
+            g_app_info_launch_default_for_uri(uri, nullptr, nullptr);
+            g_free(uri);
+        }
     }
 }
 
